@@ -13,6 +13,7 @@
 #endif
 #include "better_uv_pack_api.h"
 #include "buv_cancel_internal.h"
+#include "better_uv_seam_gnn.h"
 
 #include <algorithm>
 #include <atomic>
@@ -372,6 +373,8 @@ struct UnwrapMesh {
     bool ignore_bulk_sharp = false;
     bool use_ao = true;
     bool cut_internal = true;
+    std::vector<float> edge_gnn_prob; // populated when Edge-GNN model is loaded (Option C hybrid)
+    bool has_gnn_probs = false;
 
     FastBvh bvh;
     bool bvh_ready = false;
@@ -727,7 +730,12 @@ struct UnwrapMesh {
             double nz = 0.5 * (face_normal[ed.f0].z + face_normal[ed.f1].z);
             under_b = (nz < -0.15) ? std::max(0.68, 1.0 + 0.32 * nz) : (1.0 + 0.22 * std::max(0.0, nz));
         }
-        return std::max(1e-5, len * sharp_b * conc_b * ang_b * ao_b * zone_b * under_b);
+        double gnn_b = 1.0;
+        if (has_gnn_probs && e >= 0 && e < static_cast<int32_t>(edge_gnn_prob.size())) {
+            double p = static_cast<double>(edge_gnn_prob[e]);
+            gnn_b = std::max(0.08, 1.32 - 1.24 * p);
+        }
+        return std::max(1e-5, len * sharp_b * conc_b * ang_b * ao_b * zone_b * under_b * gnn_b);
     }
 
     // Exact topological quad-loop continuation through vertex `v` (returns -1 on non-quad / pole)
@@ -2191,14 +2199,272 @@ struct UnwrapMesh {
     }
 
     // ========================================================================
+    // OPTION C: EXACT 16 INTRINSIC POSE/SCALE-INVARIANT EDGE FEATURES + LOOP/STAR GRAPH
+    // ========================================================================
+    void extract_gnn_features_and_graph(
+        std::vector<float>& out_feats,
+        std::vector<uint8_t>& out_manifold,
+        std::vector<int32_t>& out_loop_nbs,
+        std::vector<int32_t>& out_star_offsets,
+        std::vector<int32_t>& out_star_indices
+    ) const {
+        out_feats.assign(static_cast<size_t>(E) * buv_gnn::kSeamFeatDim, 0.0f);
+        out_manifold.assign(static_cast<size_t>(E), 0u);
+        out_loop_nbs.assign(static_cast<size_t>(E) * 2u, -1);
+        out_star_offsets.assign(static_cast<size_t>(E) + 1u, 0);
+        out_star_indices.clear();
+
+        if (E <= 0 || V <= 0 || F <= 0) return;
+
+        // Mean edge length for scale invariance
+        double sum_len = 0.0;
+        int32_t man_cnt = 0;
+        std::vector<int32_t> all_man_edges;
+        all_man_edges.reserve(E);
+        std::vector<int32_t> open_verts;
+        std::vector<uint8_t> is_open_v(V, 0);
+        for (int32_t e = 0; e < E; ++e) {
+            if (edges[e].is_manifold) {
+                out_manifold[e] = 1u;
+                sum_len += edges[e].length;
+                ++man_cnt;
+                all_man_edges.push_back(e);
+            } else {
+                if (edges[e].v0 >= 0 && edges[e].v0 < V && !is_open_v[edges[e].v0]) {
+                    is_open_v[edges[e].v0] = 1; open_verts.push_back(edges[e].v0);
+                }
+                if (edges[e].v1 >= 0 && edges[e].v1 < V && !is_open_v[edges[e].v1]) {
+                    is_open_v[edges[e].v1] = 1; open_verts.push_back(edges[e].v1);
+                }
+            }
+        }
+        const double mean_elen = std::max(1e-6, (man_cnt > 0) ? (sum_len / static_cast<double>(man_cnt)) : 1.0);
+
+        // Build all-edges list for full-shell intrinsic geodesic core & boundary distance
+        std::vector<int32_t> all_e(E);
+        std::iota(all_e.begin(), all_e.end(), 0);
+
+        // Intrinsic geodesic core (exact same pose-invariant 2-sweep diameter midpoint!)
+        std::vector<double> v_geo_core(V, 0.0);
+        double max_geo = 1e-6;
+        {
+            auto d0 = local_geodesic(all_e, {0});
+            int32_t va = 0; double m0 = -1.0;
+            for (const auto& [v, d] : d0) if (d > m0) { m0 = d; va = v; }
+            auto da = local_geodesic(all_e, {va});
+            int32_t vb = va; double diam = -1.0;
+            for (const auto& [v, d] : da) if (d > diam) { diam = d; vb = v; }
+            auto db = local_geodesic(all_e, {vb});
+            int32_t v_core = va; double best_ecc = 1e30;
+            for (int32_t v = 0; v < V; ++v) {
+                auto ia = da.find(v), ib = db.find(v);
+                if (ia == da.end() || ib == db.end()) continue;
+                double ecc = std::max(ia->second, ib->second);
+                if (ecc < best_ecc) { best_ecc = ecc; v_core = v; }
+            }
+            auto gc = local_geodesic(all_e, {v_core});
+            for (const auto& [v, d] : gc) {
+                v_geo_core[v] = d;
+                if (d > max_geo) max_geo = d;
+            }
+        }
+
+        // Geodesic distance to nearest open boundary (`1.0` if closed mesh)
+        std::vector<double> v_geo_bnd(V, diag);
+        if (!open_verts.empty()) {
+            auto gb = local_geodesic(all_e, open_verts);
+            for (const auto& [v, d] : gb) v_geo_bnd[v] = d;
+        }
+
+        // Precompute unit edge directions for collinear loop-neighbor fallback on triangles/poles
+        std::vector<Vec3> e_dir(E, {1, 0, 0});
+        for (int32_t e = 0; e < E; ++e) {
+            Vec3 d = verts[edges[e].v1] - verts[edges[e].v0];
+            e_dir[e] = (d.len2() > 1e-18) ? d.normalized() : Vec3{1, 0, 0};
+        }
+
+        auto best_collinear_nb = [&](int32_t e, int32_t v) -> int32_t {
+            // 1. Exact topological quad-loop continuation first!
+            int32_t qn = quad_loop_next_edge(e, v);
+            if (qn >= 0 && edges[qn].is_manifold) return qn;
+            // 2. Fallback on triangulated meshes / poles: straightest manifold edge across `v` (cos >= 0.35)!
+            Vec3 d_in = (edges[e].v1 == v) ? e_dir[e] : (-e_dir[e]);
+            int32_t best_e = -1;
+            double best_cos = 0.35;
+            for (const auto& [nb_v, ce] : v_adj[v]) {
+                if (ce == e || !edges[ce].is_manifold) continue;
+                Vec3 d_out = (edges[ce].v0 == v) ? e_dir[ce] : (-e_dir[ce]);
+                double c = d_in.dot(d_out);
+                if (c > best_cos) { best_cos = c; best_e = ce; }
+            }
+            return best_e;
+        };
+
+        out_star_indices.reserve(static_cast<size_t>(E) * 8u);
+        const double inv_pi = 1.0 / kPi;
+        const double inv_diag = 1.0 / std::max(diag, 1e-4);
+        const double user_rad = 12.0 * kPi / 180.0;
+
+        for (int32_t e = 0; e < E; ++e) {
+            out_star_offsets[e] = static_cast<int32_t>(out_star_indices.size());
+            if (!edges[e].is_manifold) continue;
+
+            const auto& ed = edges[e];
+            int32_t u = ed.v0, v = ed.v1;
+            int32_t f0 = ed.f0, f1 = ed.f1;
+            double elen = std::max(ed.length, 1e-6);
+
+            double sdf0 = face_sdf[f0], sdf1 = face_sdf[f1];
+            double a0 = std::max(face_area[f0], 1e-10), a1 = std::max(face_area[f1], 1e-10);
+            double gk0 = vert_gauss_k[u], gk1 = vert_gauss_k[v];
+            bool qreg = (v_adj[u].size() == 4 && v_adj[v].size() == 4 &&
+                         (f_off[f0 + 1] - f_off[f0]) == 4 && (f_off[f1 + 1] - f_off[f1]) == 4);
+
+            float* fr = out_feats.data() + static_cast<size_t>(e) * buv_gnn::kSeamFeatDim;
+            fr[0]  = static_cast<float>(std::log1p(elen / mean_elen));
+            fr[1]  = static_cast<float>(ed.dihedral * inv_pi);
+            fr[2]  = static_cast<float>((ed.is_concave ? 1.0 : -1.0) * ed.dihedral * inv_pi);
+            fr[3]  = ed.is_concave ? 1.0f : 0.0f;
+            fr[4]  = static_cast<float>(ed.ao);
+            fr[5]  = static_cast<float>(std::min(sdf0, sdf1));
+            fr[6]  = static_cast<float>(std::max(sdf0, sdf1));
+            fr[7]  = static_cast<float>(std::fabs(sdf0 - sdf1));
+            fr[8]  = static_cast<float>(std::min(1.0, std::max(gk0, gk1) * inv_pi));
+            fr[9]  = static_cast<float>(std::min(1.0, 0.5 * (gk0 + gk1) * inv_pi));
+            fr[10] = static_cast<float>(clamp01(0.5 * (v_geo_core[u] + v_geo_core[v]) / max_geo));
+            fr[11] = static_cast<float>(clamp01(std::fabs(v_geo_core[u] - v_geo_core[v]) / elen));
+            fr[12] = static_cast<float>(clamp01(0.5 * (v_geo_bnd[u] + v_geo_bnd[v]) * inv_diag));
+            fr[13] = qreg ? 1.0f : 0.0f;
+            fr[14] = static_cast<float>(std::log1p(std::max(a0, a1) / std::min(a0, a1)));
+            fr[15] = ((!ignore_bulk_sharp) && ed.user_sharp && ed.dihedral >= user_rad) ? 1.0f : 0.0f;
+
+            // Build anisotropic (N_loop, N_star) edge-graph adjacency!
+            int32_t l0 = best_collinear_nb(e, u);
+            int32_t l1 = best_collinear_nb(e, v);
+            if (l1 == l0) l1 = -1;
+            out_loop_nbs[static_cast<size_t>(e) * 2u + 0u] = l0;
+            out_loop_nbs[static_cast<size_t>(e) * 2u + 1u] = l1;
+
+            // Star neighbors: all other incident manifold edges at `u` and `v` (excluding self and l0/l1)
+            auto add_star_from = [&](int32_t vert) {
+                for (const auto& [nb_v, ce] : v_adj[vert]) {
+                    if (ce == e || ce == l0 || ce == l1 || !edges[ce].is_manifold) continue;
+                    // Avoid duplicates
+                    bool dup = false;
+                    for (int32_t k = out_star_offsets[e]; k < static_cast<int32_t>(out_star_indices.size()); ++k) {
+                        if (out_star_indices[k] == ce) { dup = true; break; }
+                    }
+                    if (!dup) out_star_indices.push_back(ce);
+                }
+            };
+            add_star_from(u);
+            add_star_from(v);
+        }
+        out_star_offsets[E] = static_cast<int32_t>(out_star_indices.size());
+    }
+
+    // Prune short dangling dead-end neural seam spurs (`deg == 1` interior tails) so neural seeds stay silky-clean!
+    void prune_neural_spurs(std::vector<uint8_t>& cuts, int max_passes = 5) const {
+        std::vector<uint8_t> is_open_v(V, 0);
+        for (int32_t e = 0; e < E; ++e) {
+            if (!edges[e].is_manifold) {
+                if (edges[e].v0 >= 0 && edges[e].v0 < V) is_open_v[edges[e].v0] = 1;
+                if (edges[e].v1 >= 0 && edges[e].v1 < V) is_open_v[edges[e].v1] = 1;
+            }
+        }
+        for (int pass = 0; pass < max_passes; ++pass) {
+            std::vector<int32_t> deg(V, 0);
+            for (int32_t e = 0; e < E; ++e) {
+                if (cuts[e]) { ++deg[edges[e].v0]; ++deg[edges[e].v1]; }
+            }
+            bool changed = false;
+            for (int32_t e = 0; e < E; ++e) {
+                if (!cuts[e]) continue;
+                int32_t u = edges[e].v0, v = edges[e].v1;
+                if ((deg[u] == 1 && !is_open_v[u]) || (deg[v] == 1 && !is_open_v[v])) {
+                    cuts[e] = 0;
+                    changed = true;
+                }
+            }
+            if (!changed) break;
+        }
+    }
+
+    // Run C++17 Edge-GNN inference if model is loaded and seed high-confidence hysteresis seam loops!
+    void run_neural_seam_predictor(
+        int mode,
+        int n_threads,
+        std::vector<uint8_t>& cuts
+    ) {
+        has_gnn_probs = false;
+        edge_gnn_prob.clear();
+
+        buv_gnn::SeamGnnModel model_copy;
+        {
+            std::lock_guard<std::mutex> lk(buv_gnn::global_model_mutex());
+            if (!buv_gnn::global_model().loaded) return;
+            model_copy = buv_gnn::global_model();
+        }
+
+        std::vector<float> feats;
+        std::vector<uint8_t> is_man;
+        std::vector<int32_t> loop_nbs;
+        std::vector<int32_t> star_off;
+        std::vector<int32_t> star_idx;
+        extract_gnn_features_and_graph(feats, is_man, loop_nbs, star_off, star_idx);
+
+        edge_gnn_prob.assign(static_cast<size_t>(E), 0.0f);
+        model_copy.infer(E, feats.data(), is_man.data(), loop_nbs.data(), star_off.data(), star_idx.data(), edge_gnn_prob.data(), n_threads);
+
+        // Apply artist Protect / Attract overrides directly to neural probability map!
+        for (int32_t e = 0; e < E; ++e) {
+            if (!edges[e].is_manifold) { edge_gnn_prob[e] = 0.0f; continue; }
+            uint8_t z0 = face_zone[edges[e].f0], z1 = face_zone[edges[e].f1];
+            if (z0 == 1 && z1 == 1) edge_gnn_prob[e] = 0.0f;
+            else if (z0 == 2 && z1 == 2) edge_gnn_prob[e] = std::max(edge_gnn_prob[e], 0.96f);
+        }
+        has_gnn_probs = true;
+
+        // Hysteresis ridge seeding along loop continuations (mode 0/3=Balanced, 1=Minimal, 2=Low Stretch)
+        const float hi_thr = (mode == 1) ? 0.78f : ((mode == 2) ? 0.50f : 0.64f);
+        const float lo_thr = (mode == 1) ? 0.58f : ((mode == 2) ? 0.34f : 0.45f);
+
+        std::vector<int32_t> q;
+        std::vector<uint8_t> seeded(E, 0);
+        for (int32_t e = 0; e < E; ++e) {
+            if (edges[e].is_manifold && edge_gnn_prob[e] >= hi_thr) {
+                seeded[e] = 1;
+                q.push_back(e);
+            }
+        }
+        for (size_t qi = 0; qi < q.size(); ++qi) {
+            int32_t ce = q[qi];
+            for (int k = 0; k < 2; ++k) {
+                int32_t nb = loop_nbs[static_cast<size_t>(ce) * 2u + static_cast<size_t>(k)];
+                if (nb >= 0 && !seeded[nb] && edges[nb].is_manifold && edge_gnn_prob[nb] >= lo_thr) {
+                    seeded[nb] = 1;
+                    q.push_back(nb);
+                }
+            }
+        }
+
+        // Only commit clean closed/connected neural ridges (prune stray dead-end noise spurs!)
+        prune_neural_spurs(seeded, 5);
+        for (int32_t e = 0; e < E; ++e) {
+            if (seeded[e]) cuts[e] = 1;
+        }
+    }
+
+    // ========================================================================
     // MASTER UNIVERSAL INTRINSIC UNWRAP ENTRY POINT
     // ========================================================================
     void compute_universal_seams(
         const BuvUnwrapConfig& cfg,
+        int n_threads,
         std::vector<uint8_t>& cuts,
         int32_t& out_appendages,
         const void* cancel_tok
-    ) const {
+    ) {
         out_appendages = 0;
 
         // Guard for tiny slender whisker / hair-card shells -> ZERO seams!
@@ -2226,6 +2492,10 @@ struct UnwrapMesh {
         const double shear_thr  = is_minimal ? 3.80 : (is_low_stretch ? 2.20 : 2.85);
         const double bad_frac   = is_minimal ? 0.14 : (is_low_stretch ? 0.05 : 0.085);
         const int    lscm_rounds = is_minimal ? 2 : (is_low_stretch ? 6 : 4);
+
+        // 0. Option C Hybrid: Run Pure C++17 Edge-GNN Predictor (when `better_uv_seam_net.bin` is loaded!)
+        run_neural_seam_predictor(mode, n_threads, cuts);
+        if (buv_internal::is_cancelled(cancel_tok)) return;
 
         // 1. Hard mechanical creases (only genuine sharp folds — protected against anime/pipe shredding!)
         if ((cfg.flags & BUV_UFLAG_SPLIT_CREASES) != 0 && !is_minimal) {
@@ -2335,7 +2605,7 @@ BUV_API int32_t buv_unwrap_compute_seams(
     stats.is_organic = mesh.is_predominantly_smooth ? 1 : 0;
     stats.creature_type = mesh.is_predominantly_smooth ? 1 : 0;
 
-    mesh.compute_universal_seams(*cfg, cuts, stats.num_appendages, cancel_token);
+    mesh.compute_universal_seams(*cfg, n_threads, cuts, stats.num_appendages, cancel_token);
 
     if (buv_internal::is_cancelled(cancel_token)) {
         stats.cancelled = 1;
@@ -2379,6 +2649,95 @@ BUV_API int32_t buv_unwrap_compute_seams(
     ).count();
     if (out_stats) *out_stats = stats;
     return 1;
+}
+
+
+BUV_API int32_t buv_unwrap_load_seam_model(const char* filepath) {
+    std::lock_guard<std::mutex> lk(buv_gnn::global_model_mutex());
+    return buv_gnn::global_model().load_from_file(filepath) ? 1 : 0;
+}
+
+BUV_API int32_t buv_unwrap_has_seam_model(void) {
+    std::lock_guard<std::mutex> lk(buv_gnn::global_model_mutex());
+    return buv_gnn::global_model().loaded ? 1 : 0;
+}
+
+BUV_API int32_t buv_unwrap_extract_features(
+    const double*          verts_xyz,
+    int32_t                num_verts,
+    const int32_t*         face_vert_offsets,
+    const int32_t*         face_vert_indices,
+    int32_t                num_faces,
+    const int32_t*         edge_verts,
+    const uint8_t*         edge_sharp,
+    int32_t                num_edges,
+    float*                 out_edge_feats,
+    uint8_t*               out_edge_manifold,
+    int32_t*               out_loop_nbs,
+    int32_t*               out_star_offsets,
+    int32_t*               out_star_indices,
+    int32_t                max_star_indices,
+    float*                 out_edge_probs
+) {
+    if (!verts_xyz || num_verts <= 0 || !face_vert_offsets || !face_vert_indices ||
+        num_faces <= 0 || !edge_verts || num_edges <= 0) {
+        return -1;
+    }
+
+    int hw_threads = static_cast<int>(std::thread::hardware_concurrency());
+    if (hw_threads <= 0) hw_threads = 4;
+
+    BuvUnwrapConfig cfg{};
+    cfg.abi_version = BUV_PACK_ABI_VERSION;
+    cfg.flags = BUV_UFLAG_USE_AO;
+    cfg.seam_side_sign = 1.0;
+
+    UnwrapMesh mesh;
+    if (!mesh.build(verts_xyz, num_verts, face_vert_offsets, face_vert_indices, num_faces,
+                    edge_verts, edge_sharp, num_edges, nullptr, cfg, hw_threads, nullptr)) {
+        return -1;
+    }
+
+    std::vector<float> feats;
+    std::vector<uint8_t> is_man;
+    std::vector<int32_t> loop_nbs;
+    std::vector<int32_t> star_off;
+    std::vector<int32_t> star_idx;
+    mesh.extract_gnn_features_and_graph(feats, is_man, loop_nbs, star_off, star_idx);
+
+    const int32_t req_star = static_cast<int32_t>(star_idx.size());
+    if (out_edge_feats) {
+        std::memcpy(out_edge_feats, feats.data(), feats.size() * sizeof(float));
+    }
+    if (out_edge_manifold) {
+        std::memcpy(out_edge_manifold, is_man.data(), is_man.size() * sizeof(uint8_t));
+    }
+    if (out_loop_nbs) {
+        std::memcpy(out_loop_nbs, loop_nbs.data(), loop_nbs.size() * sizeof(int32_t));
+    }
+    if (out_star_offsets) {
+        std::memcpy(out_star_offsets, star_off.data(), star_off.size() * sizeof(int32_t));
+    }
+    if (out_star_indices && max_star_indices >= req_star && req_star > 0) {
+        std::memcpy(out_star_indices, star_idx.data(), star_idx.size() * sizeof(int32_t));
+    }
+    if (out_edge_probs) {
+        std::memset(out_edge_probs, 0, static_cast<size_t>(num_edges) * sizeof(float));
+        buv_gnn::SeamGnnModel model_copy;
+        bool has_m = false;
+        {
+            std::lock_guard<std::mutex> lk(buv_gnn::global_model_mutex());
+            if (buv_gnn::global_model().loaded) {
+                model_copy = buv_gnn::global_model();
+                has_m = true;
+            }
+        }
+        if (has_m) {
+            model_copy.infer(num_edges, feats.data(), is_man.data(), loop_nbs.data(),
+                             star_off.data(), star_idx.data(), out_edge_probs, hw_threads);
+        }
+    }
+    return req_star;
 }
 
 } // extern "C"

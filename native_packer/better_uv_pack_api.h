@@ -33,6 +33,7 @@ extern "C" {
 #define BUV_CAP_VULKAN_GPU     (1 << 1)
 #define BUV_CAP_VULKAN_SW      (1 << 2)
 #define BUV_CAP_UNWRAP_NATIVE  (1 << 3)
+#define BUV_CAP_SEAM_GNN       (1 << 4)
 
 // Pack flags
 #define BUV_FLAG_ALLOW_ROTATE  (1u << 0)
@@ -160,6 +161,31 @@ BUV_API int32_t buv_unwrap_compute_seams(
     double*                out_planar_normals,
     BuvUnwrapStats*        out_stats,
     void*                  cancel_token
+);
+
+BUV_API int32_t buv_unwrap_load_seam_model(const char* filepath);
+BUV_API int32_t buv_unwrap_has_seam_model(void);
+
+// Extracts the exact 16 pose/scale-invariant intrinsic edge features & Loop+Star edge graph
+// used by the C++17 Edge-GNN (guarantees ZERO train/inference feature skew!).
+// If `out_star_indices` is NULL or `max_star_indices` is 0, returns required `star_indices` count.
+// If `out_edge_probs` is non-NULL and a model is loaded, writes neural seam probabilities in [0, 1].
+BUV_API int32_t buv_unwrap_extract_features(
+    const double*          verts_xyz,
+    int32_t                num_verts,
+    const int32_t*         face_vert_offsets,
+    const int32_t*         face_vert_indices,
+    int32_t                num_faces,
+    const int32_t*         edge_verts,
+    const uint8_t*         edge_sharp,
+    int32_t                num_edges,
+    float*                 out_edge_feats,
+    uint8_t*               out_edge_manifold,
+    int32_t*               out_loop_nbs,
+    int32_t*               out_star_offsets,
+    int32_t*               out_star_indices,
+    int32_t                max_star_indices,
+    float*                 out_edge_probs
 );
 
 #ifdef __cplusplus

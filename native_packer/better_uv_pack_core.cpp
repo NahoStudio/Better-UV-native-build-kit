@@ -1349,16 +1349,16 @@ BUV_API int32_t buv_get_abi_version(void) {
 
 BUV_API int32_t buv_get_capabilities(char* out_name, int32_t max_len) {
     auto vk_info = buv_vk::query_device_info();
-    int32_t caps = BUV_CAP_CPU_MT | BUV_CAP_UNWRAP_NATIVE;
+    int32_t caps = BUV_CAP_CPU_MT | BUV_CAP_UNWRAP_NATIVE | BUV_CAP_SEAM_GNN;
     std::string label;
     if (vk_info.available && vk_info.is_hardware) {
         caps |= BUV_CAP_VULKAN_GPU;
-        label = "BetterUV v5.0 Vulkan GPU + CPU (" + vk_info.device_name + ")";
+        label = "BetterUV v6.0 Edge-GNN Vulkan GPU + CPU (" + vk_info.device_name + ")";
     } else if (vk_info.available) {
         caps |= BUV_CAP_VULKAN_SW;
-        label = "BetterUV v5.0 Native C++17 (Vulkan SW: " + vk_info.device_name + ")";
+        label = "BetterUV v6.0 Edge-GNN Native C++17 (Vulkan SW: " + vk_info.device_name + ")";
     } else {
-        label = "BetterUV v5.0 Native C++17 (Multi-Anchor + Continuous Compaction)";
+        label = "BetterUV v6.0 Edge-GNN Native C++17 (Multi-Anchor + Continuous Compaction)";
     }
     if (out_name && max_len > 0) {
         std::strncpy(out_name, label.c_str(), static_cast<size_t>(max_len - 1));
