@@ -47,7 +47,7 @@ from . import ops_check, ops_pack, pack_native, uv_utils
 SEAM_CONTROL_LAYER_NAME = "better_uv_seam_control"  # 0=Neutral, 1=Protect, 2=Attract
 
 
-# Tracks repeated Smart Unwrap clicks on the same selection across 12 layout combinations
+# Tracks repeated Smart Unwrap clicks on the same selection across 4 universal intrinsic modes
 _UNWRAP_CYCLE_STATE = {
     "signature": None,
     "variant": 0,
@@ -56,20 +56,20 @@ _UNWRAP_CYCLE_STATE = {
 
 
 def reset_unwrap_cycle_state():
-    """Reset Smart Unwrap cycling so the next click starts cleanly at 1/12 (Auto Smart)."""
+    """Reset Smart Unwrap cycling so the next click starts cleanly at 1/4 (Balanced)."""
     _UNWRAP_CYCLE_STATE["signature"] = None
     _UNWRAP_CYCLE_STATE["variant"] = 0
     _UNWRAP_CYCLE_STATE["active_label"] = ""
 
 
 def get_unwrap_cycle_label():
-    """Return active Smart Unwrap variant label (e.g. '3/12 - Angle-Based Pelt') or '' when idle."""
+    """Return active Smart Unwrap mode label (e.g. '2/4 - Minimal Seams') or '' when idle."""
     return _UNWRAP_CYCLE_STATE["active_label"] if _UNWRAP_CYCLE_STATE["signature"] is not None else ""
 
 
 _VARIANTS = (
     (
-        "Auto Smart",
+        "Balanced",
         "AUTO",
         +1.0,
         True,
@@ -77,92 +77,28 @@ _VARIANTS = (
         {"torso_mode": "FRONT_BACK", "split_distal": True, "mid_limb": False, "crown_t": False, "detach_parts": False, "sensitive_parts": False},
     ),
     (
-        "Crown Relief",
+        "Minimal Seams",
         "MINIMUM_STRETCH",
         +1.0,
         False,
-        0.0,
-        {"torso_mode": "FRONT_BACK", "split_distal": True, "mid_limb": False, "crown_t": True, "detach_parts": False, "sensitive_parts": False},
+        84.0,
+        {"torso_mode": "BACK_SPINE", "split_distal": False, "mid_limb": False, "crown_t": False, "detach_parts": False, "sensitive_parts": False, "hs_method": "ANGLE_BASED"},
     ),
     (
-        "Angle-Based Pelt",
-        "ANGLE_BASED",
+        "Low Stretch",
+        "MINIMUM_STRETCH",
         +1.0,
         True,
         62.0,
-        {"torso_mode": "FRONT_BACK", "split_distal": True, "mid_limb": False, "crown_t": False, "detach_parts": False, "sensitive_parts": False},
+        {"torso_mode": "FRONT_BACK", "split_distal": True, "mid_limb": True, "crown_t": False, "detach_parts": True, "sensitive_parts": True, "hs_method": "MINIMUM_STRETCH"},
     ),
     (
-        "Single-Piece Torso",
-        "MINIMUM_STRETCH",
+        "Angle-Based",
+        "ANGLE_BASED",
         +1.0,
         True,
         74.0,
-        {"torso_mode": "BACK_SPINE", "split_distal": True, "mid_limb": False, "crown_t": False, "detach_parts": False, "sensitive_parts": False, "hs_method": "CONFORMAL", "hs_seam_side": -1.0},
-    ),
-    (
-        "Wrap Torso (Angle)",
-        "ANGLE_BASED",
-        +1.0,
-        True,
-        68.0,
-        {"torso_mode": "BACK_SPINE", "split_distal": True, "mid_limb": False, "crown_t": False, "detach_parts": False, "sensitive_parts": False, "hs_seam_side": -1.0},
-    ),
-    (
-        "Mid-Limb Split",
-        "MINIMUM_STRETCH",
-        +1.0,
-        True,
-        56.0,
-        {"torso_mode": "FRONT_BACK", "split_distal": True, "mid_limb": True, "crown_t": False, "detach_parts": False, "sensitive_parts": False, "hs_method": "CONFORMAL"},
-    ),
-    (
-        "Whole Limbs",
-        "ANGLE_BASED",
-        +1.0,
-        True,
-        48.0,
-        {"torso_mode": "FRONT_BACK", "split_distal": False, "mid_limb": False, "crown_t": False, "detach_parts": False, "sensitive_parts": False, "hs_method": "MINIMUM_STRETCH"},
-    ),
-    (
-        "Whole Limbs (Relief)",
-        "MINIMUM_STRETCH",
-        +1.0,
-        True,
-        84.0,
-        {"torso_mode": "FRONT_BACK", "split_distal": False, "mid_limb": False, "crown_t": True, "detach_parts": False, "sensitive_parts": False, "hs_method": "ANGLE_BASED"},
-    ),
-    (
-        "Anatomical Detail",
-        "MINIMUM_STRETCH",
-        +1.0,
-        True,
-        82.0,
-        {"torso_mode": "FRONT_BACK", "split_distal": True, "mid_limb": False, "crown_t": False, "detach_parts": True, "sensitive_parts": True, "hs_method": "CONFORMAL"},
-    ),
-    (
-        "Conformal Pelt",
-        "CONFORMAL",
-        +1.0,
-        True,
-        54.0,
-        {"torso_mode": "FRONT_BACK", "split_distal": True, "mid_limb": False, "crown_t": False, "detach_parts": False, "sensitive_parts": False, "hs_method": "MINIMUM_STRETCH"},
-    ),
-    (
-        "Compact Low-Island",
-        "MINIMUM_STRETCH",
-        +1.0,
-        False,
-        0.0,
-        {"torso_mode": "BACK_SPINE", "split_distal": False, "mid_limb": False, "crown_t": False, "detach_parts": False, "sensitive_parts": False, "hs_method": "ANGLE_BASED", "hs_seam_side": -1.0},
-    ),
-    (
-        "Split Limbs & Spine",
-        "ANGLE_BASED",
-        +1.0,
-        True,
-        42.0,
-        {"torso_mode": "BACK_SPINE", "split_distal": True, "mid_limb": True, "crown_t": True, "detach_parts": False, "sensitive_parts": False, "hs_method": "CONFORMAL", "hs_seam_side": -1.0},
+        {"torso_mode": "FRONT_BACK", "split_distal": True, "mid_limb": False, "crown_t": False, "detach_parts": False, "sensitive_parts": False, "hs_method": "CONFORMAL"},
     ),
 )
 
@@ -8416,14 +8352,14 @@ class BETTERUV_OT_toggle_control_overlay(bpy.types.Operator):
 
 
 class BETTERUV_OT_smart_unwrap(_SmartUnwrapBase, bpy.types.Operator):
-    """Unwrap the mesh automatically with minimal distortion and clean island layout (click repeatedly to cycle 12 layouts)"""
+    """Unwrap the mesh automatically with minimal distortion and clean island layout (click repeatedly to cycle 4 universal modes: Balanced, Minimal Seams, Low Stretch, Angle-Based)"""
     bl_idname = "better_uv.smart_unwrap"
     bl_label = "Smart Unwrap"
     bl_options = {"REGISTER", "UNDO"}
 
 
 class BETTERUV_OT_reset_unwrap_cycle(bpy.types.Operator):
-    """Reset the Smart Unwrap variant cycle back to 1/12 (Auto Smart)"""
+    """Reset the Smart Unwrap variant cycle back to 1/4 (Balanced)"""
     bl_idname = "better_uv.reset_unwrap_cycle"
     bl_label = "Reset Unwrap Cycle"
     bl_options = {"INTERNAL"}
@@ -8435,7 +8371,7 @@ class BETTERUV_OT_reset_unwrap_cycle(bpy.types.Operator):
     def execute(self, context):
         reset_unwrap_cycle_state()
         ops_pack._redraw_all(context)
-        self.report({"INFO"}, "Smart Unwrap cycle reset to 1/12 (Auto Smart).")
+        self.report({"INFO"}, "Smart Unwrap cycle reset to 1/4 (Balanced).")
         return {"FINISHED"}
 
 
