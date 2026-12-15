@@ -1,0 +1,80 @@
+#version 450
+// Better UV Native Packer — Phase 4 Vulkan Compute Shader
+// Evaluates all candidate placements (x, y, rot_idx) in parallel against the tile occupancy bitmask.
+// Pure 32-bit integer arithmetic + atomicMin: 100% compatible with Vulkan 1.0/1.1+ on
+// NVIDIA, AMD, Intel, Apple Silicon (MoltenVK), and Mesa Lavapipe.
+// Copyright (c) 2026 Naho Studio. Licensed under GPL-3.0-or-later.
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer OccBuf  { uint occ[]; };
+layout(std430, set = 0, binding = 1) readonly buffer MaskBuf { uint masks[]; };
+layout(std430, set = 0, binding = 2) readonly buffer MetaBuf { uint meta[]; };
+layout(std430, set = 0, binding = 3) buffer          OutBuf  { uint rot_best[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint grid_res;
+    uint w32;
+    uint border;
+    uint lim_hi;
+    uint heuristic;
+    uint max_used_x;
+    uint max_used_y;
+    uint n_rots;
+} pc;
+
+void main() {
+    uint r_idx = gl_GlobalInvocationID.z;
+    if (r_idx >= pc.n_rots) return;
+
+    uint x = pc.border + gl_GlobalInvocationID.x;
+    uint y = pc.border + gl_GlobalInvocationID.y;
+
+    uint m_off = r_idx << 2u;
+    uint bw       = meta[m_off + 0u];
+    uint bh       = meta[m_off + 1u];
+    uint mw       = meta[m_off + 2u];
+    uint data_off = meta[m_off + 3u];
+
+    if (bw == 0u || bh == 0u || (x + bw) > pc.lim_hi || (y + bh) > pc.lim_hi) return;
+
+    uint nx = max(pc.max_used_x, x + bw);
+    uint ny = max(pc.max_used_y, y + bh);
+    uint box_s = max(nx, ny);
+    uint box_m1 = (box_s > 0u) ? min(box_s - 1u, 511u) : 0u;
+
+    uint k0 = (y << 9u) | x;
+    uint k1 = (x << 9u) | y;
+    uint k2 = (box_m1 << 18u) | (y << 9u) | x;
+    uint k3 = ((x + y) << 18u) | (box_m1 << 9u) | y;
+
+    uint key = (pc.heuristic == 0u) ? k0 :
+               ((pc.heuristic == 1u) ? k1 :
+               ((pc.heuristic == 2u) ? k2 : k3));
+
+    if (key >= rot_best[r_idx]) return;
+
+    uint w_off = x >> 5u;
+    uint b_sh  = x & 31u;
+    uint r_sh  = 32u - b_sh;
+    bool aligned = (b_sh == 0u);
+
+    for (uint ry = 0u; ry < bh; ++ry) {
+        uint dst_base = (y + ry) * pc.w32 + w_off;
+        uint src_base = data_off + ry * mw;
+        for (uint w = 0u; w < mw; ++w) {
+            uint v = masks[src_base + w];
+            if (v == 0u) continue;
+            if (aligned) {
+                if ((occ[dst_base + w] & v) != 0u) return;
+            } else {
+                if ((occ[dst_base + w] & (v << b_sh)) != 0u) return;
+                uint hi = v >> r_sh;
+                if (hi != 0u && (w_off + w + 1u) < pc.w32) {
+                    if ((occ[dst_base + w + 1u] & hi) != 0u) return;
+                }
+            }
+        }
+    }
+    atomicMin(rot_best[r_idx], key);
+}

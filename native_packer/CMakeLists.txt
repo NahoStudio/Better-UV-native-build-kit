@@ -6,7 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
-option(BUV_ENABLE_VULKAN "Enable Phase 4 Vulkan Compute GPU backend" OFF)
+option(BUV_REBUILD_SHADERS "Recompile pack_eval.comp to pack_eval_spv.h using glslc if available" OFF)
 
 # Match exact filenames expected by better_uv/pack_native.py
 string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" BUV_PROC)
@@ -37,8 +37,10 @@ else()
     endif()
 endif()
 
+# Zero-SDK Dynamic Vulkan Compute + Multi-Thread C++17 Core
 set(BUV_SOURCES
     better_uv_pack_core.cpp
+    better_uv_pack_vulkan.cpp
 )
 
 add_library(better_uv_pack SHARED ${BUV_SOURCES})
@@ -58,18 +60,10 @@ if(MSVC)
 else()
     target_compile_options(better_uv_pack PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter)
     find_package(Threads REQUIRED)
-    target_link_libraries(better_uv_pack PRIVATE Threads::Threads)
+    target_link_libraries(better_uv_pack PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
     if(WIN32)
-        # Static link MinGW runtime so the DLL has zero external MinGW dependencies!
         target_link_options(better_uv_pack PRIVATE -static-libgcc -static-libstdc++ -Wl,-Bstatic -lwinpthread -Wl,-Bdynamic)
     endif()
-endif()
-
-# Phase 4 Vulkan hook (activated automatically when Phase 4 vulkan backend is added)
-if(BUV_ENABLE_VULKAN)
-    find_package(Vulkan REQUIRED)
-    target_compile_definitions(better_uv_pack PRIVATE BUV_HAS_VULKAN=1)
-    target_link_libraries(better_uv_pack PRIVATE Vulkan::Vulkan)
 endif()
 
 # Copy built binary directly into ../better_uv/bin/

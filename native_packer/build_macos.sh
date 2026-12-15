@@ -11,5 +11,7 @@ else
 fi
 clang++ -O3 -std=c++17 -fPIC -dynamiclib -pthread -DBUV_PACK_EXPORTS \
     -Wall -Wextra -Wno-unused-parameter \
-    "${SCRIPT_DIR}/better_uv_pack_core.cpp" -o "${OUT}"
+    "${SCRIPT_DIR}/better_uv_pack_core.cpp" \
+    "${SCRIPT_DIR}/better_uv_pack_vulkan.cpp" \
+    -o "${OUT}"
 echo "[SUCCESS] Built ${OUT}"

@@ -31,6 +31,7 @@ extern "C" {
 // Capability bits
 #define BUV_CAP_CPU_MT         (1 << 0)
 #define BUV_CAP_VULKAN_GPU     (1 << 1)
+#define BUV_CAP_VULKAN_SW      (1 << 2)
 
 // Pack flags
 #define BUV_FLAG_ALLOW_ROTATE  (1u << 0)

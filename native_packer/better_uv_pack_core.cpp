@@ -12,6 +12,7 @@
 #define BUV_PACK_EXPORTS
 #endif
 #include "better_uv_pack_api.h"
+#include "better_uv_pack_vulkan.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1081,6 +1082,111 @@ static bool try_pack_at_scale(
     return true;
 }
 
+// Convert 64-bit IslandMask vector to 32-bit GpuRotMask vector for Vulkan Compute dispatch.
+static void build_gpu_masks_from_cpu(
+    const std::vector<std::vector<IslandMask>>& cpu_masks,
+    std::vector<std::vector<buv_vk::GpuRotMask>>& gpu_masks_out
+) {
+    gpu_masks_out.resize(cpu_masks.size());
+    for (size_t i = 0; i < cpu_masks.size(); ++i) {
+        const auto& src_rots = cpu_masks[i];
+        auto& dst_rots = gpu_masks_out[i];
+        dst_rots.resize(src_rots.size());
+        for (size_t r = 0; r < src_rots.size(); ++r) {
+            const IslandMask& m = src_rots[r];
+            buv_vk::GpuRotMask gm;
+            if (m.valid()) {
+                gm.bw = m.bw;
+                gm.bh = m.bh;
+                gm.words32 = (m.bw + 31) >> 5;
+                gm.rows32.assign(static_cast<size_t>(m.bh) * gm.words32, 0u);
+                for (int y = 0; y < m.bh; ++y) {
+                    const uint64_t* srow = &m.rows[static_cast<size_t>(y) * m.words];
+                    uint32_t* drow = &gm.rows32[static_cast<size_t>(y) * gm.words32];
+                    for (int w = 0; w < gm.words32; ++w) {
+                        uint64_t word64 = srow[w >> 1];
+                        drow[w] = (w & 1) ? static_cast<uint32_t>(word64 >> 32)
+                                          : static_cast<uint32_t>(word64 & 0xFFFFFFFFULL);
+                    }
+                }
+            }
+            dst_rots[r] = std::move(gm);
+        }
+    }
+}
+
+// Vulkan GPU-accelerated placement pass: evaluates ALL (x, y, rot_idx) in parallel on GPU!
+static bool try_pack_at_scale_gpu(
+    bool allow_software_vk,
+    const std::vector<IslandData>& movables,
+    const std::vector<int>& order,
+    int grid_res,
+    int border_cells,
+    int num_tiles,
+    int heuristic,
+    const DilationKernel& kern,
+    const std::vector<TileGrid>& base_tiles,
+    const std::vector<std::vector<IslandMask>>& masks_by_isl,
+    const std::vector<std::vector<buv_vk::GpuRotMask>>& gpu_masks_by_isl,
+    std::vector<PlacedItem>& out_placed,
+    StampScratch& scratch,
+    const CancelToken* cancel_tok
+) {
+    const int n = static_cast<int>(order.size());
+    out_placed.clear();
+    out_placed.reserve(n);
+
+    std::vector<TileGrid> tiles = base_tiles;
+
+    for (int step_i = 0; step_i < n; ++step_i) {
+        if ((step_i & 7) == 0 && cancel_tok && cancel_tok->cancelled.load(std::memory_order_relaxed)) {
+            return false;
+        }
+        const int mi = order[step_i];
+        const auto& m_rots = masks_by_isl[mi];
+        const auto& g_rots = gpu_masks_by_isl[mi];
+
+        int best_tile = -1;
+        int best_rot = -1;
+        int best_x = 0;
+        int best_y = 0;
+
+        for (int t_idx = 0; t_idx < num_tiles; ++t_idx) {
+            const TileGrid& tg = tiles[t_idx];
+            buv_vk::GpuPlacementResult gres;
+            bool ok = buv_vk::eval_island_on_gpu(
+                allow_software_vk,
+                grid_res,
+                border_cells,
+                heuristic,
+                tg.max_used_x,
+                tg.max_used_y,
+                tg.occ.data(),
+                tg.W,
+                g_rots,
+                gres
+            );
+            if (!ok) {
+                return false;
+            }
+            if (gres.found && gres.rot_idx >= 0 && gres.rot_idx < static_cast<int>(m_rots.size())) {
+                best_tile = t_idx;
+                best_rot = gres.rot_idx;
+                best_x = gres.gx;
+                best_y = gres.gy;
+                break; // First tile with valid placement wins (packs tightly into earliest UDIM tile)
+            }
+        }
+
+        if (best_tile < 0) {
+            return false;
+        }
+        tiles[best_tile].stamp_dilated(m_rots[best_rot], best_x, best_y, kern, scratch);
+        out_placed.push_back({movables[mi].orig_idx, best_tile, best_rot, best_x, best_y});
+    }
+    return true;
+}
+
 static bool build_masks_for_scale(
     const std::vector<IslandData>& movables,
     double scale,
@@ -1240,12 +1346,23 @@ BUV_API int32_t buv_get_abi_version(void) {
 }
 
 BUV_API int32_t buv_get_capabilities(char* out_name, int32_t max_len) {
+    auto vk_info = buv_vk::query_device_info();
+    int32_t caps = BUV_CAP_CPU_MT;
+    std::string label;
+    if (vk_info.available && vk_info.is_hardware) {
+        caps |= BUV_CAP_VULKAN_GPU;
+        label = "BetterUV Vulkan GPU + CPU (" + vk_info.device_name + ")";
+    } else if (vk_info.available) {
+        caps |= BUV_CAP_VULKAN_SW;
+        label = "BetterUV Native C++17 v4 (Vulkan SW: " + vk_info.device_name + ")";
+    } else {
+        label = "BetterUV Native C++17 v4 (Multi-Anchor + Continuous Compaction)";
+    }
     if (out_name && max_len > 0) {
-        const char* name = "BetterUV Native C++17 v3 (Multi-Anchor + Continuous Compaction)";
-        std::strncpy(out_name, name, static_cast<size_t>(max_len - 1));
+        std::strncpy(out_name, label.c_str(), static_cast<size_t>(max_len - 1));
         out_name[max_len - 1] = '\0';
     }
-    return BUV_CAP_CPU_MT;
+    return caps;
 }
 
 BUV_API void* buv_create_cancel_token(void) {
@@ -1447,58 +1564,15 @@ BUV_API int32_t buv_pack_run(
     std::vector<PlacedItem> best_placed_final;
     std::vector<int> elite_order;
 
-    // Seed global_best_grid_scale with 1 ultra-fast deterministic pass (Heuristic 0: Bottom-Left)
-    {
-        std::mt19937 rng0(static_cast<uint32_t>(cfg->seed + 7));
-        std::vector<int> ord0 = build_candidate_order(movables, 0, elite_order, rng0);
-        std::vector<std::vector<IslandMask>> m0;
-        std::vector<PlacedItem> pl0;
-        StampScratch scr0;
-
-        if (keep_scale && scale_hi >= 0.999999) {
-            if (build_masks_for_scale(movables, 1.0, grid_res, border_cells, exact_shape, m0) &&
-                try_pack_at_scale(movables, ord0, grid_res, border_cells, num_tiles, 0, kern, base_tiles, m0, pl0, scr0, cancel_tok)) {
-                best_grid_scale_final = 1.0;
-                best_placed_final = pl0;
-                elite_order = ord0;
-                global_best_grid_scale.store(1.0, std::memory_order_relaxed);
-                found_keep_scale_1.store(true, std::memory_order_relaxed);
-                iters_done.fetch_add(1, std::memory_order_relaxed);
-            }
-        }
-        if (!found_keep_scale_1.load(std::memory_order_relaxed)) {
-            double lo = 0.0, hi = scale_hi;
-            double s_try = hi * 0.78;
-            for (int k = 0; k < 10; ++k) {
-                if (build_masks_for_scale(movables, s_try, grid_res, border_cells, exact_shape, m0) &&
-                    try_pack_at_scale(movables, ord0, grid_res, border_cells, num_tiles, 0, kern, base_tiles, m0, pl0, scr0, cancel_tok)) {
-                    lo = s_try;
-                    best_grid_scale_final = s_try;
-                    best_placed_final = pl0;
-                    elite_order = ord0;
-                    break;
-                }
-                hi = s_try;
-                s_try *= 0.72;
-            }
-            if (lo > 0.0) {
-                for (int b = 0; b < 6; ++b) {
-                    if ((hi - lo) <= std::max(1e-4, lo * 0.003)) break;
-                    double mid = 0.5 * (lo + hi);
-                    if (build_masks_for_scale(movables, mid, grid_res, border_cells, exact_shape, m0) &&
-                        try_pack_at_scale(movables, ord0, grid_res, border_cells, num_tiles, 0, kern, base_tiles, m0, pl0, scr0, cancel_tok)) {
-                        lo = mid;
-                        best_grid_scale_final = mid;
-                        best_placed_final = pl0;
-                    } else {
-                        hi = mid;
-                    }
-                }
-                global_best_grid_scale.store(best_grid_scale_final, std::memory_order_relaxed);
-            }
-            iters_done.fetch_add(1, std::memory_order_relaxed);
-        }
-        next_task.store(1, std::memory_order_relaxed);
+    // Determine Vulkan GPU participation (Hardware GPU cooperates with CPU in AUTO;
+    // explicit BUV_BACKEND_VULKAN_GPU runs directly on Vulkan GPU, including software Vulkan for testing!)
+    const auto vk_info = buv_vk::query_device_info();
+    const bool force_gpu = (cfg->backend == BUV_BACKEND_VULKAN_GPU) && vk_info.available;
+    const bool coop_gpu  = (cfg->backend == BUV_BACKEND_AUTO) && vk_info.available && vk_info.is_hardware;
+    const bool use_gpu_worker = force_gpu || coop_gpu;
+    const bool allow_sw_vk = force_gpu;
+    if (use_gpu_worker) {
+        stats.backend_used = BUV_BACKEND_VULKAN_GPU;
     }
 
     auto is_stopped = [&]() -> bool {
@@ -1515,8 +1589,70 @@ BUV_API int32_t buv_pack_run(
         return false;
     };
 
-    auto worker_fn = [&](int tid) {
+    // Seed global_best_grid_scale with 1 deterministic pass (GPU when force_gpu, fast CPU otherwise)
+    {
+        std::mt19937 rng0(static_cast<uint32_t>(cfg->seed + 7));
+        std::vector<int> ord0 = build_candidate_order(movables, 0, elite_order, rng0);
+        std::vector<std::vector<IslandMask>> m0;
+        std::vector<std::vector<buv_vk::GpuRotMask>> gm0;
+        std::vector<PlacedItem> pl0;
+        StampScratch scr0;
+
+        auto run_seed_pack = [&](double s) -> bool {
+            if (!build_masks_for_scale(movables, s, grid_res, border_cells, exact_shape, m0)) return false;
+            if (force_gpu) {
+                build_gpu_masks_from_cpu(m0, gm0);
+                return try_pack_at_scale_gpu(allow_sw_vk, movables, ord0, grid_res, border_cells, num_tiles, 2, kern, base_tiles, m0, gm0, pl0, scr0, cancel_tok);
+            }
+            return try_pack_at_scale(movables, ord0, grid_res, border_cells, num_tiles, 0, kern, base_tiles, m0, pl0, scr0, cancel_tok);
+        };
+
+        if (keep_scale && scale_hi >= 0.999999) {
+            if (run_seed_pack(1.0)) {
+                best_grid_scale_final = 1.0;
+                best_placed_final = pl0;
+                elite_order = ord0;
+                global_best_grid_scale.store(1.0, std::memory_order_relaxed);
+                found_keep_scale_1.store(true, std::memory_order_relaxed);
+                iters_done.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        if (!found_keep_scale_1.load(std::memory_order_relaxed)) {
+            double lo = 0.0, hi = scale_hi;
+            double s_try = hi * 0.78;
+            for (int k = 0; k < 10 && !is_stopped(); ++k) {
+                if (run_seed_pack(s_try)) {
+                    lo = s_try;
+                    best_grid_scale_final = s_try;
+                    best_placed_final = pl0;
+                    elite_order = ord0;
+                    break;
+                }
+                hi = s_try;
+                s_try *= 0.72;
+            }
+            if (lo > 0.0) {
+                for (int b = 0; b < 6 && !is_stopped(); ++b) {
+                    if ((hi - lo) <= std::max(1e-4, lo * 0.003)) break;
+                    double mid = 0.5 * (lo + hi);
+                    if (run_seed_pack(mid)) {
+                        lo = mid;
+                        best_grid_scale_final = mid;
+                        best_placed_final = pl0;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                global_best_grid_scale.store(best_grid_scale_final, std::memory_order_relaxed);
+            }
+            iters_done.fetch_add(1, std::memory_order_relaxed);
+        }
+        next_task.store(1, std::memory_order_relaxed);
+    }
+
+    auto worker_fn = [&](int tid, bool is_gpu_lane) {
         std::vector<std::vector<IslandMask>> masks;
+        std::vector<std::vector<buv_vk::GpuRotMask>> gpu_masks;
         double cached_mask_scale = -1.0;
         std::vector<PlacedItem> cand_placed;
         StampScratch scratch;
@@ -1524,6 +1660,9 @@ BUV_API int32_t buv_pack_run(
         auto ensure_masks = [&](double s) -> bool {
             if (std::fabs(s - cached_mask_scale) < 1e-9) return true;
             if (build_masks_for_scale(movables, s, grid_res, border_cells, exact_shape, masks)) {
+                if (is_gpu_lane) {
+                    build_gpu_masks_from_cpu(masks, gpu_masks);
+                }
                 cached_mask_scale = s;
                 return true;
             }
@@ -1531,13 +1670,25 @@ BUV_API int32_t buv_pack_run(
             return false;
         };
 
+        auto run_pack = [&](const std::vector<int>& ord, int heur) -> bool {
+            if (is_gpu_lane) {
+                return try_pack_at_scale_gpu(
+                    allow_sw_vk, movables, ord, grid_res, border_cells, num_tiles, heur,
+                    kern, base_tiles, masks, gpu_masks, cand_placed, scratch, cancel_tok
+                );
+            }
+            return try_pack_at_scale(
+                movables, ord, grid_res, border_cells, num_tiles, heur,
+                kern, base_tiles, masks, cand_placed, scratch, cancel_tok
+            );
+        };
+
         while (!is_stopped()) {
             int task_id = next_task.fetch_add(1, std::memory_order_relaxed);
             if (task_id >= max_iters) break;
 
-            // Favor faster heuristics (0=BL, 1=LB, 2=Compact, 3=Diag); on huge N>=250 focus heavily on 0/1/2!
-            const int heur = (movables.size() >= 250) ? (task_id % 3) : (task_id % 4);
-            const int order_id = task_id / ((movables.size() >= 250) ? 3 : 4);
+            const int heur = (movables.size() >= 250 && !is_gpu_lane) ? (task_id % 3) : (task_id % 4);
+            const int order_id = task_id / ((movables.size() >= 250 && !is_gpu_lane) ? 3 : 4);
 
             std::vector<int> local_elite;
             {
@@ -1550,8 +1701,7 @@ BUV_API int32_t buv_pack_run(
             double cur_global = global_best_grid_scale.load(std::memory_order_relaxed);
 
             if (keep_scale && scale_hi >= 0.999999 && cur_global < 0.999999) {
-                if (ensure_masks(1.0) &&
-                    try_pack_at_scale(movables, ord, grid_res, border_cells, num_tiles, heur, kern, base_tiles, masks, cand_placed, scratch, cancel_tok)) {
+                if (ensure_masks(1.0) && run_pack(ord, heur)) {
                     std::lock_guard<std::mutex> lk(best_mtx);
                     if (1.0 > best_grid_scale_final) {
                         best_grid_scale_final = 1.0;
@@ -1576,8 +1726,7 @@ BUV_API int32_t buv_pack_run(
                     iters_done.fetch_add(1, std::memory_order_relaxed);
                     continue;
                 }
-                if (ensure_masks(probe) &&
-                    try_pack_at_scale(movables, ord, grid_res, border_cells, num_tiles, heur, kern, base_tiles, masks, cand_placed, scratch, cancel_tok)) {
+                if (ensure_masks(probe) && run_pack(ord, heur)) {
                     lo = probe;
                     local_best_s = probe;
                     local_best_pl = cand_placed;
@@ -1588,8 +1737,7 @@ BUV_API int32_t buv_pack_run(
             } else {
                 double s_try = hi * 0.65;
                 for (int k = 0; k < 8 && !is_stopped(); ++k) {
-                    if (ensure_masks(s_try) &&
-                        try_pack_at_scale(movables, ord, grid_res, border_cells, num_tiles, heur, kern, base_tiles, masks, cand_placed, scratch, cancel_tok)) {
+                    if (ensure_masks(s_try) && run_pack(ord, heur)) {
                         lo = s_try;
                         local_best_s = s_try;
                         local_best_pl = cand_placed;
@@ -1607,8 +1755,7 @@ BUV_API int32_t buv_pack_run(
             for (int b = 0; b < 6 && !is_stopped(); ++b) {
                 if ((hi - lo) <= std::max(1e-4, lo * 0.003)) break;
                 double mid = 0.5 * (lo + hi);
-                if (ensure_masks(mid) &&
-                    try_pack_at_scale(movables, ord, grid_res, border_cells, num_tiles, heur, kern, base_tiles, masks, cand_placed, scratch, cancel_tok)) {
+                if (ensure_masks(mid) && run_pack(ord, heur)) {
                     lo = mid;
                     local_best_s = mid;
                     local_best_pl = cand_placed;
@@ -1631,13 +1778,19 @@ BUV_API int32_t buv_pack_run(
     };
 
     if (!is_stopped() && max_iters > 1) {
-        if (n_threads == 1) {
-            worker_fn(0);
+        if (force_gpu) {
+            // Dedicated Vulkan GPU execution lane
+            worker_fn(0, true);
+        } else if (n_threads == 1 && !coop_gpu) {
+            worker_fn(0, false);
         } else {
+            // Cooperative CPU + Vulkan GPU worker pool: thread 0 drives Vulkan GPU when hardware GPU is present!
             std::vector<std::thread> pool;
-            pool.reserve(n_threads);
-            for (int t = 0; t < n_threads; ++t) {
-                pool.emplace_back(worker_fn, t);
+            int total_lanes = coop_gpu ? std::max(2, n_threads) : n_threads;
+            pool.reserve(total_lanes);
+            for (int t = 0; t < total_lanes; ++t) {
+                bool is_gpu = (coop_gpu && t == 0);
+                pool.emplace_back(worker_fn, t, is_gpu);
             }
             for (auto& th : pool) th.join();
         }

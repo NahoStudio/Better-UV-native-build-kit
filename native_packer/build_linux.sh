@@ -10,6 +10,8 @@ else
   OUT="${BIN_DIR}/better_uv_pack_linux_x64.so"
 fi
 g++ -O3 -std=c++17 -fPIC -shared -pthread -DBUV_PACK_EXPORTS \
-    -Wall -Wextra -Wno-unused-parameter \
-    "${SCRIPT_DIR}/better_uv_pack_core.cpp" -o "${OUT}"
+    -Wall -Wextra -Wpedantic -Wno-unused-parameter \
+    "${SCRIPT_DIR}/better_uv_pack_core.cpp" \
+    "${SCRIPT_DIR}/better_uv_pack_vulkan.cpp" \
+    -ldl -o "${OUT}"
 echo "[SUCCESS] Built ${OUT}"
