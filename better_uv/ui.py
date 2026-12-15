@@ -4,7 +4,7 @@
 import bpy
 from bpy.types import Panel
 
-from . import ops_brush_unwrap, ops_check, ops_pack, ops_trim, ops_unwrap, ops_uv_hover, pack_native, uv_utils
+from . import ops_brush_unwrap, ops_check, ops_pack, ops_trim, ops_unwrap, ops_uv_hover, uv_utils
 
 
 class BETTERUV_OT_cancel_progress(bpy.types.Operator):
@@ -245,9 +245,7 @@ def _draw_pack_section(layout, props, packing, brushing=False):
     if packing:
         st = ops_pack.PACK_STATE
         info = col.box()
-        eng_tag = getattr(st, "engine_label", "")
-        eng_suffix = f"  [{eng_tag}]" if eng_tag else ""
-        info.label(text=f"Optimizing... Pass {st.iteration}{eng_suffix}", icon="TIME")
+        info.label(text=f"Optimizing... Pass {st.iteration}", icon="TIME")
         info.label(text=f"Coverage: {st.best_coverage:.2f}% ({st.improvements}x better)")
         if st.capped_by_strip:
             info.label(text="Long strip limits scale (run Smart Unwrap)", icon="INFO")
@@ -290,15 +288,6 @@ def _draw_pack_section(layout, props, packing, brushing=False):
         boost_sub = row3.row(align=True)
         boost_sub.enabled = (not props.pack_keep_scale) and (props.pack_mode != "TO_FREE") and (props.pack_udim_tiles == 1)
         boost_sub.prop(props, "pack_boost_small", text="Boost Small", toggle=True)
-        from . import properties as _buv_props
-        _prefs_eng = _buv_props.get_addon_prefs()
-        _eng_mode = getattr(_prefs_eng, "pack_engine", "AUTO") if _prefs_eng is not None else "AUTO"
-        eng_row = col.row(align=True)
-        eng_row.scale_y = 0.85
-        eng_row.label(
-            text=f"Engine: {pack_native.get_engine_status_label(_eng_mode)}",
-            icon=("SHADERFX" if (pack_native.is_native_available() and _eng_mode != "PYTHON") else "INFO"),
-        )
 
 
 def _draw_trim_section(layout, props, busy, compact=False):

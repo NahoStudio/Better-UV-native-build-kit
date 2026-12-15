@@ -2502,8 +2502,6 @@ def _format_pack_mode_label(job, best_pls):
         parts.append("boost small")
     if job.get("pixel_snap"):
         parts.append(f"pixel snap {job.get('tex_w', 2048)}x{job.get('tex_h', 2048)}")
-    if job.get("use_native") and job.get("engine_label"):
-        parts.append(job["engine_label"])
     return ", ".join(parts)
 
 
@@ -2675,7 +2673,7 @@ class BETTERUV_OT_quick_pack(bpy.types.Operator):
 
                 self._native_thread = threading.Thread(target=_bg, daemon=True)
                 self._native_thread.start()
-                uv_utils.PROGRESS_STATE.update(context, 0.25, f"{job['engine_label']}: packing {n_items} islands...")
+                uv_utils.PROGRESS_STATE.update(context, 0.25, f"Packing {n_items} islands...")
                 self._timer = context.window_manager.event_timer_add(0.02, window=context.window)
                 context.window_manager.modal_handler_add(self)
                 return {"RUNNING_MODAL"}
@@ -3009,9 +3007,8 @@ class BETTERUV_OT_smart_pack(bpy.types.Operator):
                         PACK_STATE.best_coverage = _write_pack_placements(context, job, self._best_pls)
                         improved = True
 
-            eng_tag = f" ({PACK_STATE.engine_label})" if PACK_STATE.engine_label else ""
             header_msg = (
-                f"Better UV Smart Pack{eng_tag}  |  Pass: {PACK_STATE.iteration}  |  "
+                f"Better UV Smart Pack  |  Pass: {PACK_STATE.iteration}  |  "
                 f"Coverage: {PACK_STATE.best_coverage:.2f}% ({PACK_STATE.improvements}x better)  |  "
                 f"[Enter] Apply   [Esc] Cancel"
             )

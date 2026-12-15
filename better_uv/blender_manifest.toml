@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "better_uv"
-version = "3.0.0"
+version = "1.0.0"
 name = "Better UV"
 tagline = "UV unwrapping, interactive 3D edge tracing, stretch optimization, UDIM packing, and Trim Sheets"
 maintainer = "Naho Studio"

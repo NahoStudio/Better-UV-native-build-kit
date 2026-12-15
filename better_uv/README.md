@@ -1,4 +1,4 @@
-# Better UV (v3.0.0)
+# Better UV (v1.0.0)
 
 **Better UV** is a Blender 5.0+ extension by **Naho Studio** for fast, clean UV unwrapping, interactive 3D edge-loop tracing, stretch reduction, UDIM/material packing, Trim Sheets, and visual UV inspection.
 
@@ -10,10 +10,10 @@
 
 ## Installation
 
-1. Download `better_uv-v3.0.0.zip` (do **not** extract it).
+1. Download `better_uv-v1.0.0.zip` (do **not** extract it).
 2. In Blender, open **Edit → Preferences → Get Extensions**.
 3. Click the top-right dropdown (**∨**) and choose **Install from Disk...**.
-4. Select `better_uv-v3.0.0.zip` and enable **Better UV**.
+4. Select `better_uv-v1.0.0.zip` and enable **Better UV**.
 5. Open the sidebar (`N`) in the **3D Viewport** or **UV Editor** and select the **Better UV** tab.
 
 ---
