@@ -17,11 +17,22 @@ BUV_BACKEND_VULKAN_GPU = 2
 BUV_CAP_CPU_MT = 1 << 0
 BUV_CAP_VULKAN_GPU = 1 << 1
 BUV_CAP_VULKAN_SW = 1 << 2
+BUV_CAP_UNWRAP_NATIVE = 1 << 3
 
 BUV_FLAG_ALLOW_ROTATE = 1 << 0
 BUV_FLAG_KEEP_SCALE = 1 << 1
 BUV_FLAG_PIXEL_SNAP = 1 << 2
 BUV_FLAG_PRECISE_SHAPE = 1 << 3
+
+BUV_UFLAG_USE_AO = 1 << 0
+BUV_UFLAG_CUT_INTERNAL = 1 << 1
+BUV_UFLAG_SPLIT_CREASES = 1 << 2
+BUV_UFLAG_CROWN_T = 1 << 3
+BUV_UFLAG_DETACH_PARTS = 1 << 4
+BUV_UFLAG_SENSITIVE_PARTS = 1 << 5
+BUV_UFLAG_BACK_SPINE = 1 << 6
+BUV_UFLAG_SPLIT_DISTAL = 1 << 7
+BUV_UFLAG_MID_LIMB = 1 << 8
 
 
 class BuvPackConfig(ctypes.Structure):
@@ -81,6 +92,32 @@ class BuvPackStats(ctypes.Structure):
         ("grid_res_used", ctypes.c_int32),
         ("best_scale", ctypes.c_double),
         ("coverage_pct", ctypes.c_double),
+        ("elapsed_ms", ctypes.c_double),
+    ]
+
+
+class BuvUnwrapConfig(ctypes.Structure):
+    _fields_ = [
+        ("abi_version", ctypes.c_int32),
+        ("variant_id", ctypes.c_int32),
+        ("num_threads", ctypes.c_int32),
+        ("max_time_ms", ctypes.c_int32),
+        ("flags", ctypes.c_uint32),
+        ("crease_deg", ctypes.c_double),
+        ("seam_side_sign", ctypes.c_double),
+    ]
+
+
+class BuvUnwrapStats(ctypes.Structure):
+    _fields_ = [
+        ("success", ctypes.c_int32),
+        ("is_organic", ctypes.c_int32),
+        ("creature_type", ctypes.c_int32),
+        ("num_charts", ctypes.c_int32),
+        ("num_seams", ctypes.c_int32),
+        ("num_appendages", ctypes.c_int32),
+        ("threads_used", ctypes.c_int32),
+        ("cancelled", ctypes.c_int32),
         ("elapsed_ms", ctypes.c_double),
     ]
 
@@ -180,6 +217,26 @@ class _NativeEngineLoader:
             ]
             lib.buv_pack_run.restype = ctypes.c_int32
 
+            if hasattr(lib, "buv_unwrap_compute_seams"):
+                lib.buv_unwrap_compute_seams.argtypes = [
+                    ctypes.POINTER(BuvUnwrapConfig),
+                    ctypes.POINTER(ctypes.c_double),
+                    ctypes.c_int32,
+                    ctypes.POINTER(ctypes.c_int32),
+                    ctypes.POINTER(ctypes.c_int32),
+                    ctypes.c_int32,
+                    ctypes.POINTER(ctypes.c_int32),
+                    ctypes.POINTER(ctypes.c_uint8),
+                    ctypes.c_int32,
+                    ctypes.POINTER(ctypes.c_uint8),
+                    ctypes.POINTER(ctypes.c_uint8),
+                    ctypes.POINTER(ctypes.c_uint8),
+                    ctypes.POINTER(ctypes.c_double),
+                    ctypes.POINTER(BuvUnwrapStats),
+                    ctypes.c_void_p,
+                ]
+                lib.buv_unwrap_compute_seams.restype = ctypes.c_int32
+
             buf = ctypes.create_string_buffer(256)
             caps = int(lib.buv_get_capabilities(buf, 256))
             self._lib = lib
@@ -227,6 +284,14 @@ def has_vulkan_gpu():
 
 def has_any_vulkan():
     return bool(_LOADER.capabilities & (BUV_CAP_VULKAN_GPU | BUV_CAP_VULKAN_SW))
+
+
+def has_native_unwrap():
+    return bool(
+        _LOADER.ensure_loaded()
+        and (_LOADER.capabilities & BUV_CAP_UNWRAP_NATIVE)
+        and hasattr(_LOADER.lib, "buv_unwrap_compute_seams")
+    )
 
 
 def get_engine_status_label(mode="AUTO"):
@@ -459,3 +524,127 @@ def pack_subjob_native(
         "elapsed_ms": float(stats.elapsed_ms),
     }
     return score, placements, stats_dict
+
+
+def unwrap_compute_seams_native(
+    verts_xyz,
+    face_vert_offsets,
+    face_vert_indices,
+    edge_verts,
+    edge_sharp=None,
+    face_zone=None,
+    variant_id=0,
+    use_ao=True,
+    cut_internal=True,
+    split_creases=True,
+    crease_deg=74.0,
+    seam_side_sign=1.0,
+    crown_t=False,
+    detach_parts=False,
+    sensitive_parts=False,
+    back_spine=False,
+    split_distal=True,
+    mid_limb=False,
+    max_time_ms=0,
+    cancel_token=None,
+):
+    """
+    Run C++17 Multi-Thread Universal Smart Unwrap seam computation on a connected shell.
+    Accepts NumPy contiguous arrays (preferred, zero-copy) or Python sequences.
+    Releases Python GIL during the native C++ call!
+    Returns `(ok, seam_u8_np, planar_u8_np, planar_normals_f64_np, stats_dict)`.
+    """
+    if not has_native_unwrap():
+        return False, None, None, None, None
+
+    import numpy as np
+    lib = _LOADER.lib
+
+    v_arr = np.ascontiguousarray(verts_xyz, dtype=np.float64).reshape(-1)
+    nv = v_arr.size // 3
+    fo_arr = np.ascontiguousarray(face_vert_offsets, dtype=np.int32).reshape(-1)
+    fi_arr = np.ascontiguousarray(face_vert_indices, dtype=np.int32).reshape(-1)
+    nf = max(0, fo_arr.size - 1)
+    ev_arr = np.ascontiguousarray(edge_verts, dtype=np.int32).reshape(-1)
+    ne = ev_arr.size // 2
+    if nv <= 0 or nf <= 0 or ne <= 0:
+        return False, None, None, None, None
+
+    es_arr = (
+        np.ascontiguousarray(edge_sharp, dtype=np.uint8).reshape(-1)
+        if edge_sharp is not None
+        else np.zeros(ne, dtype=np.uint8)
+    )
+    fz_arr = (
+        np.ascontiguousarray(face_zone, dtype=np.uint8).reshape(-1)
+        if face_zone is not None
+        else np.zeros(nf, dtype=np.uint8)
+    )
+
+    out_seam = np.zeros(ne, dtype=np.uint8)
+    out_planar = np.zeros(nf, dtype=np.uint8)
+    out_pnorm = np.zeros((nf, 3), dtype=np.float64)
+
+    flags = 0
+    if use_ao:
+        flags |= BUV_UFLAG_USE_AO
+    if cut_internal:
+        flags |= BUV_UFLAG_CUT_INTERNAL
+    if split_creases:
+        flags |= BUV_UFLAG_SPLIT_CREASES
+    if crown_t:
+        flags |= BUV_UFLAG_CROWN_T
+    if detach_parts:
+        flags |= BUV_UFLAG_DETACH_PARTS
+    if sensitive_parts:
+        flags |= BUV_UFLAG_SENSITIVE_PARTS
+    if back_spine:
+        flags |= BUV_UFLAG_BACK_SPINE
+    if split_distal:
+        flags |= BUV_UFLAG_SPLIT_DISTAL
+    if mid_limb:
+        flags |= BUV_UFLAG_MID_LIMB
+
+    cfg = BuvUnwrapConfig(
+        abi_version=BUV_PACK_ABI_VERSION,
+        variant_id=int(variant_id),
+        num_threads=0,
+        max_time_ms=int(max_time_ms),
+        flags=flags,
+        crease_deg=float(crease_deg),
+        seam_side_sign=float(seam_side_sign),
+    )
+    stats = BuvUnwrapStats()
+
+    ok = lib.buv_unwrap_compute_seams(
+        ctypes.byref(cfg),
+        v_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        nv,
+        fo_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        fi_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        nf,
+        ev_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        es_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        ne,
+        fz_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        out_seam.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        out_planar.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        out_pnorm.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        ctypes.byref(stats),
+        cancel_token,
+    )
+
+    stats_dict = {
+        "success": bool(ok and stats.success),
+        "is_organic": bool(stats.is_organic),
+        "creature_type": int(stats.creature_type),
+        "num_charts": int(stats.num_charts),
+        "num_seams": int(stats.num_seams),
+        "num_appendages": int(stats.num_appendages),
+        "threads_used": int(stats.threads_used),
+        "cancelled": bool(stats.cancelled),
+        "elapsed_ms": float(stats.elapsed_ms),
+    }
+    if not stats_dict["success"]:
+        return False, None, None, None, stats_dict
+    return True, out_seam, out_planar, out_pnorm, stats_dict

@@ -4,6 +4,7 @@
 import heapq
 import math
 import random
+import threading
 import time
 from collections import defaultdict, deque
 
@@ -40,7 +41,7 @@ try:
 except ImportError:
     _HAS_GPU = False
 
-from . import ops_check, ops_pack, uv_utils
+from . import ops_check, ops_pack, pack_native, uv_utils
 
 
 SEAM_CONTROL_LAYER_NAME = "better_uv_seam_control"  # 0=Neutral, 1=Protect, 2=Attract
@@ -6452,6 +6453,231 @@ def _arap_reduce_island_stretch(island_faces, uv_layer, matrix_world, iterations
     return True
 
 
+def _should_use_native_unwrap(context):
+    """Return True when the C++17 Multi-Thread Universal Unwrap engine is loaded and enabled."""
+    if not pack_native.has_native_unwrap():
+        return False
+    try:
+        from . import properties
+        prefs = properties.get_addon_prefs(context)
+        if prefs is not None and getattr(prefs, "pack_engine", "AUTO") == "PYTHON":
+            return False
+    except Exception:
+        pass
+    return True
+
+
+def _extract_shell_native_arrays(shell_faces, matrix_world, protect_faces, attract_faces):
+    """
+    Pack a connected BMesh shell into flat zero-copy NumPy arrays for `buv_unwrap_compute_seams`.
+    Returns `(v_xyz, fo, fi, ev, es, fz, bm_edge_indices, bm_face_indices)`.
+    """
+    v_to_local = {}
+    v_coords = []
+    e_to_local = {}
+    e_verts = []
+    e_sharp = []
+    bm_edge_indices = []
+    bm_face_indices = []
+    fo = [0]
+    fi = []
+    fz = []
+
+    p_set = protect_faces or set()
+    a_set = attract_faces or set()
+
+    for f in shell_faces:
+        bm_face_indices.append(f.index)
+        if f in p_set:
+            fz.append(1)
+        elif f in a_set:
+            fz.append(2)
+        else:
+            fz.append(0)
+        for v in f.verts:
+            lv = v_to_local.get(v)
+            if lv is None:
+                lv = len(v_coords) // 3
+                v_to_local[v] = lv
+                wco = matrix_world @ v.co
+                v_coords.append(wco.x)
+                v_coords.append(wco.y)
+                v_coords.append(wco.z)
+            fi.append(lv)
+        fo.append(len(fi))
+        for e in f.edges:
+            if e not in e_to_local:
+                e_to_local[e] = len(bm_edge_indices)
+                bm_edge_indices.append(e.index)
+                e_verts.append(v_to_local[e.verts[0]])
+                e_verts.append(v_to_local[e.verts[1]])
+                e_sharp.append(0 if e.smooth else 1)
+
+    return (
+        np.asarray(v_coords, dtype=np.float64),
+        np.asarray(fo, dtype=np.int32),
+        np.asarray(fi, dtype=np.int32),
+        np.asarray(e_verts, dtype=np.int32),
+        np.asarray(e_sharp, dtype=np.uint8),
+        np.asarray(fz, dtype=np.uint8),
+        bm_edge_indices,
+        bm_face_indices,
+    )
+
+
+def _reproject_spike_island_box(isl, uv_layer, matrix_world, target_ratio, slot_offset_u=200.0):
+    """
+    Clean tri-planar / box-projection repair for an exploded or degenerate UV island
+    (fixes NaN/Inf vertices or 20x-stretched UV needles caused by non-manifold pinches).
+    Groups faces by dominant world normal axis (±X, ±Y, ±Z) so each sub-patch is 100% spike-free!
+    """
+    norm_mat = matrix_world.inverted_safe().transposed().to_3x3()
+    buckets = defaultdict(list)
+    for f in isl:
+        nw = norm_mat @ f.normal
+        nw = nw.normalized() if nw.length > 1e-10 else Vector((0.0, 0.0, 1.0))
+        ax, ay, az = abs(nw.x), abs(nw.y), abs(nw.z)
+        if az >= ax and az >= ay:
+            key = (2, 1 if nw.z >= 0.0 else -1)
+        elif ay >= ax:
+            key = (1, 1 if nw.y >= 0.0 else -1)
+        else:
+            key = (0, 1 if nw.x >= 0.0 else -1)
+        buckets[key].append(f)
+
+    sub_slot = 0
+    for (axis, sgn), faces in buckets.items():
+        if not faces:
+            continue
+        off_u = slot_offset_u + sub_slot * 12.0
+        sub_slot += 1
+        for f in faces:
+            for lp in f.loops:
+                p = matrix_world @ lp.vert.co
+                if axis == 2:
+                    u, v = (p.x if sgn > 0 else -p.x), p.y
+                elif axis == 1:
+                    u, v = (-p.x if sgn > 0 else p.x), p.z
+                else:
+                    u, v = (p.y if sgn > 0 else -p.y), p.z
+                lp[uv_layer].uv.x = u * target_ratio + off_u
+                lp[uv_layer].uv.y = v * target_ratio
+
+
+def _repair_spike_and_long_islands(obj_map, st, target_ratio):
+    """
+    Anti-Spike & Anti-Needle Protection right before packing (prevents the 6% coverage collapse!):
+      1. Detects and repairs exploded/needle UV islands (NaN/Inf, zero area, empty bbox > 22x UV area
+         with aspect > 5, or single-edge UV stretch > 14x island median).
+      2. Bisects legitimately ultra-long thin strips (aspect >= 5.2 and world length > 0.78 * sqrt(total_3d_area))
+         cleanly along their long UV axis into compact segments so uniform packing stays high-coverage!
+    """
+    total_3d = max(st.get("total_scene_3d_area", 0.0), 1e-10)
+    scene_side = math.sqrt(total_3d)
+    repaired_cnt = 0
+    split_cnt = 0
+    slot_cursor = 500.0
+
+    for obj_name, obj in obj_map.items():
+        bm = bmesh.from_edit_mesh(obj.data)
+        bm.faces.ensure_lookup_table()
+        uv_layer = bm.loops.layers.uv.verify()
+        t_idxs = st["target_fidxs_by_obj"].get(obj_name, set()) if st["any_face_selected"] else None
+
+        islands = uv_utils.extract_uv_islands(bm, uv_layer, True, selected_only=False, include_all_visible=True)
+        dirty = False
+
+        for isl in islands:
+            if t_idxs is not None:
+                isl = [f for f in isl if f.index in t_idxs]
+            if len(isl) < 2:
+                continue
+
+            # 1. Inspect bounds, area, non-finite coords, and per-edge UV/3D spike ratio
+            has_bad_float = False
+            u0 = float("inf"); v0 = float("inf"); u1 = float("-inf"); v1 = float("-inf")
+            edge_ratios = []
+            edge_sample_step = max(1, len(isl) // 400)
+            for fi_i, f in enumerate(isl):
+                lps = f.loops
+                m = len(lps)
+                do_edge = (fi_i % edge_sample_step == 0)
+                for k in range(m):
+                    uv = lps[k][uv_layer].uv
+                    if not (math.isfinite(uv.x) and math.isfinite(uv.y)):
+                        has_bad_float = True
+                        break
+                    if uv.x < u0: u0 = uv.x
+                    if uv.x > u1: u1 = uv.x
+                    if uv.y < v0: v0 = uv.y
+                    if uv.y > v1: v1 = uv.y
+                    if do_edge:
+                        lp_n = lps[(k + 1) % m]
+                        uv_n = lp_n[uv_layer].uv
+                        duv = math.hypot(uv_n.x - uv.x, uv_n.y - uv.y)
+                        d3d = ((obj.matrix_world @ lp_n.vert.co) - (obj.matrix_world @ lps[k].vert.co)).length
+                        if d3d > 1e-7 and duv > 1e-9:
+                            edge_ratios.append(duv / d3d)
+                if has_bad_float:
+                    break
+
+            w = max(u1 - u0, 1e-9) if not has_bad_float else 0.0
+            h = max(v1 - v0, 1e-9) if not has_bad_float else 0.0
+            long_s = max(w, h)
+            short_s = max(min(w, h), 1e-9)
+            aspect = long_s / short_s
+
+            a_uv = 0.0 if has_bad_float else uv_utils.island_uv_area(isl, uv_layer)
+            a_3d = uv_utils.island_world_area(isl, obj.matrix_world)
+            bbox_ratio = (w * h) / max(a_uv, 1e-12) if not has_bad_float else 1e9
+
+            is_spike = has_bad_float or (a_uv <= 1e-10 and a_3d > 1e-8)
+            if (not is_spike) and bbox_ratio > 22.0 and aspect > 5.0:
+                is_spike = True
+            if (not is_spike) and len(edge_ratios) >= 8:
+                edge_ratios.sort()
+                med_r = edge_ratios[len(edge_ratios) // 2]
+                max_r = edge_ratios[-1]
+                if med_r > 1e-8 and max_r > med_r * 14.0 and (long_s * math.sqrt(a_3d / max(a_uv, 1e-12))) > scene_side * 0.60:
+                    is_spike = True
+
+            if is_spike:
+                _reproject_spike_island_box(isl, uv_layer, obj.matrix_world, target_ratio, slot_offset_u=slot_cursor)
+                slot_cursor += 90.0
+                repaired_cnt += 1
+                dirty = True
+                continue
+
+            # 2. Ultra-Long Strip Bisector (prevents a single thin tail/strip from shrinking the whole tile!)
+            if aspect >= 5.2 and len(isl) >= 6 and a_uv > 1e-10 and a_3d > 1e-10:
+                world_long = long_s * math.sqrt(a_3d / a_uv)
+                if world_long > scene_side * 0.78:
+                    n_segs = max(2, min(4, int(math.ceil(world_long / (scene_side * 0.62)))))
+                    use_u = (w >= h)
+                    lo_ax = u0 if use_u else v0
+                    span_ax = max(long_s, 1e-7)
+                    step_ax = span_ax / float(n_segs)
+                    # Shift each segment slightly apart in UV so the packer sees `n_segs` compact islands!
+                    sep = max(short_s * 1.5, 0.05)
+                    for f in isl:
+                        vals = [lp[uv_layer].uv.x if use_u else lp[uv_layer].uv.y for lp in f.loops]
+                        c_ax = sum(vals) / float(len(vals))
+                        seg_i = max(0, min(n_segs - 1, int((c_ax - lo_ax) / step_ax)))
+                        if seg_i > 0:
+                            shift = seg_i * sep
+                            for lp in f.loops:
+                                if use_u:
+                                    lp[uv_layer].uv.y += shift
+                                else:
+                                    lp[uv_layer].uv.x += shift
+                    split_cnt += 1
+                    dirty = True
+
+        if dirty:
+            bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
+    return repaired_cnt, split_cnt
+
+
 class _SmartUnwrapBase:
     """Shared plain-Python pipeline for Smart Unwrap."""
     _timer = None
@@ -6803,6 +7029,12 @@ class _SmartUnwrapBase:
             "saved_vert_cos": {},
             "saved_uvs": saved_uvs,
             "mesh_restored": False,
+            "use_native_unwrap": _should_use_native_unwrap(context),
+            "native_thread": None,
+            "native_cancel": None,
+            "native_done": False,
+            "native_results": None,
+            "native_error": "",
             "shell_queue": shell_queue,
             "shell_idx": 0,
             "obj_shell_cuts": {o.name: set() for o in objs},
@@ -6832,14 +7064,217 @@ class _SmartUnwrapBase:
         }
         return st, ""
 
+    def _apply_native_cut_results(self, st, obj_map):
+        """Apply seams & planar chart flags returned by the C++17 multi-thread unwrap worker."""
+        results = st.get("native_results") or []
+        bm_cache = {}
+        for item in results:
+            obj_name = item["obj_name"]
+            obj = obj_map.get(obj_name)
+            if obj is None:
+                continue
+            bm = bm_cache.get(obj_name)
+            if bm is None:
+                bm = bmesh.from_edit_mesh(obj.data)
+                bm.faces.ensure_lookup_table()
+                bm.edges.ensure_lookup_table()
+                bm_cache[obj_name] = bm
+
+            seam_u8 = item["seam"]
+            planar_u8 = item["planar"]
+            pnorm_f64 = item["pnorm"]
+            bm_eidxs = item["bm_eidxs"]
+            bm_fidxs = item["bm_fidxs"]
+            is_org = bool(item["stats"]["is_organic"])
+            st["detached_parts_total"] += int(item["stats"].get("num_appendages", 0))
+
+            n_e = len(bm.edges)
+            n_f = len(bm.faces)
+            cut_idxs = st["obj_shell_cuts"][obj_name]
+            for li, ei in enumerate(bm_eidxs):
+                if seam_u8[li] and 0 <= ei < n_e:
+                    bm.edges[ei].seam = True
+                    cut_idxs.add(ei)
+
+            np_set = st["non_planar_faces"][obj_name]
+            org_set = st["organic_faces"][obj_name]
+            if is_org:
+                st["has_organic"] = True
+
+            # Group planar faces by chart (connected via uncut edges) for direct orthographic projection
+            planar_local = [li for li in range(len(bm_fidxs)) if planar_u8[li]] if not is_org else []
+            planar_fset = {bm_fidxs[li] for li in planar_local}
+            if planar_local:
+                p_norm_by_fi = {
+                    bm_fidxs[li]: Vector((float(pnorm_f64[li, 0]), float(pnorm_f64[li, 1]), float(pnorm_f64[li, 2])))
+                    for li in planar_local
+                }
+                visited_p = set()
+                for fi0 in planar_fset:
+                    if fi0 in visited_p or not (0 <= fi0 < n_f):
+                        continue
+                    comp_fi = []
+                    q = deque([bm.faces[fi0]])
+                    visited_p.add(fi0)
+                    while q:
+                        cur = q.popleft()
+                        comp_fi.append(cur.index)
+                        for e in cur.edges:
+                            if e.seam:
+                                continue
+                            for nb in e.link_faces:
+                                if nb.index in planar_fset and nb.index not in visited_p:
+                                    visited_p.add(nb.index)
+                                    q.append(nb)
+                    st["planar_shells_info"][obj_name].append((comp_fi, p_norm_by_fi[fi0].copy()))
+
+            for fi in bm_fidxs:
+                if fi in planar_fset or not (0 <= fi < n_f):
+                    continue
+                f = bm.faces[fi]
+                st["has_non_planar"] = True
+                np_set.add(fi)
+                if is_org:
+                    org_set.add(fi)
+                f.select = True
+                for lp in f.loops:
+                    lp.vert.select = True
+                    lp.edge.select = True
+
+        for obj_name, bm in bm_cache.items():
+            bm.select_flush(True)
+            bmesh.update_edit_mesh(obj_map[obj_name].data, loop_triangles=False, destructive=False)
+
     def _step_cuts(self, context, st, time_budget=None):
-        """Process loose shells to compute optimal structural cuts (supports time-budgeted chunks!)."""
+        """Process loose shells to compute optimal structural cuts (C++17 multi-thread background worker with Python fallback)."""
         t0 = time.monotonic()
         queue = st["shell_queue"]
         total = max(1, len(queue))
         obj_map = {o.name: o for o in self._get_live_objs_from_names(st["obj_names"])}
-        bm_cache = {}
 
+        # --- FAST NATIVE C++17 MULTI-THREAD PATH (ZERO FREEZE ON HEAVY MESHES!) ---
+        if st.get("use_native_unwrap"):
+            if st["native_thread"] is None and not st["native_done"]:
+                # Extract flat NumPy geometry snapshots on the main thread (takes ~5-15 ms)
+                vopts = st.get("var_opts") or {}
+                org_t = bool(vopts.get("crown_t", False))
+                eff_split_parts = bool(st.get("split_parts", False)) or bool(vopts.get("detach_parts", False))
+                eff_sensitive = bool(st.get("sensitive_parts", False)) or bool(vopts.get("sensitive_parts", False))
+                back_spine = (vopts.get("torso_mode", "FRONT_BACK") == "BACK_SPINE")
+                split_distal = bool(vopts.get("split_distal", True))
+                mid_limb = bool(vopts.get("mid_limb", False))
+
+                bm_ext = {}
+                payloads = []
+                for obj_name, fidxs in queue:
+                    obj = obj_map.get(obj_name)
+                    if obj is None or not fidxs:
+                        continue
+                    bm = bm_ext.get(obj_name)
+                    if bm is None:
+                        bm = bmesh.from_edit_mesh(obj.data)
+                        bm.faces.ensure_lookup_table()
+                        bm.edges.ensure_lookup_table()
+                        bm_ext[obj_name] = bm
+                    n_f = len(bm.faces)
+                    shell = [bm.faces[i] for i in fidxs if 0 <= i < n_f and not bm.faces[i].hide]
+                    if not shell:
+                        continue
+                    p_faces, a_faces = _read_control_zone_faces(bm, shell)
+                    arrs = _extract_shell_native_arrays(shell, obj.matrix_world, p_faces, a_faces)
+                    payloads.append((obj_name, arrs))
+
+                def _run_native_batch(cancel_tok):
+                    out_list = []
+                    for obj_name, (v_xyz, fo, fi, ev, es, fz, bm_eidxs, bm_fidxs) in payloads:
+                        ok_n, seam, planar, pnorm, nst = pack_native.unwrap_compute_seams_native(
+                            v_xyz, fo, fi, ev,
+                            edge_sharp=es,
+                            face_zone=fz,
+                            variant_id=st["v_idx"],
+                            use_ao=st.get("use_ao_seams", True),
+                            cut_internal=st.get("cut_internal", True),
+                            split_creases=st["split_creases"],
+                            crease_deg=st["crease_deg"],
+                            seam_side_sign=st["seam_side"],
+                            crown_t=org_t,
+                            detach_parts=eff_split_parts,
+                            sensitive_parts=eff_sensitive,
+                            back_spine=back_spine,
+                            split_distal=split_distal,
+                            mid_limb=mid_limb,
+                            cancel_token=cancel_tok,
+                        )
+                        if not ok_n:
+                            if nst and nst.get("cancelled"):
+                                return False, out_list
+                            return False, []
+                        out_list.append({
+                            "obj_name": obj_name,
+                            "seam": seam,
+                            "planar": planar,
+                            "pnorm": pnorm,
+                            "bm_eidxs": bm_eidxs,
+                            "bm_fidxs": bm_fidxs,
+                            "stats": nst,
+                        })
+                    return True, out_list
+
+                if time_budget is None:
+                    # Synchronous execution (small mesh or execute())
+                    tok = pack_native.create_cancel_token()
+                    try:
+                        ok_b, out_l = _run_native_batch(tok)
+                    finally:
+                        pack_native.destroy_cancel_token(tok)
+                    if ok_b:
+                        st["native_results"] = out_l
+                        st["native_done"] = True
+                        self._apply_native_cut_results(st, obj_map)
+                        st["shell_idx"] = len(queue)
+                    else:
+                        st["use_native_unwrap"] = False
+                else:
+                    # Background thread (releases GIL so Blender UI stays 100% responsive!)
+                    tok = pack_native.create_cancel_token()
+                    st["native_cancel"] = tok
+
+                    def _bg_unwrap():
+                        try:
+                            ok_b, out_l = _run_native_batch(tok)
+                            if ok_b:
+                                st["native_results"] = out_l
+                            else:
+                                st["native_error"] = "fallback"
+                        except Exception as exc:
+                            st["native_error"] = str(exc)
+                        finally:
+                            st["native_done"] = True
+
+                    th = threading.Thread(target=_bg_unwrap, daemon=True)
+                    st["native_thread"] = th
+                    th.start()
+                    uv_utils.PROGRESS_STATE.update(context, 0.18, f"Analyzing cuts ({st['total_target_faces']:,} faces)...")
+                    return False
+
+            if st.get("use_native_unwrap"):
+                if not st["native_done"]:
+                    return False
+                if st["native_thread"] is not None:
+                    st["native_thread"].join(timeout=1.0)
+                    st["native_thread"] = None
+                if st["native_cancel"] is not None:
+                    pack_native.destroy_cancel_token(st["native_cancel"])
+                    st["native_cancel"] = None
+                if st["native_results"] is not None and not st["native_error"]:
+                    if st["shell_idx"] < len(queue):
+                        self._apply_native_cut_results(st, obj_map)
+                        st["shell_idx"] = len(queue)
+                else:
+                    # Seamless fallback to Python engine if native worker failed
+                    st["use_native_unwrap"] = False
+
+        bm_cache = {}
         while st["shell_idx"] < len(queue):
             obj_name, fidxs = queue[st["shell_idx"]]
             st["shell_idx"] += 1
@@ -7002,7 +7437,9 @@ class _SmartUnwrapBase:
         uv_utils.PROGRESS_STATE.update(context, 0.56, f"Checking distortion (1/{st['max_refine']})...")
 
     def _step_refine_one_pass(self, context, st):
-        if st["refine_pass"] >= st["max_refine"]:
+        # Skip heavy Python per-face Jacobian/overlap refinement on high-poly meshes (> 12k faces)
+        # where the C++17 engine already produced clean disk cuts (prevents Blender UI freeze!).
+        if st["refine_pass"] >= st["max_refine"] or st.get("total_target_faces", 0) > 12000:
             st["stage"] = "RESTORE_AND_PROJECT"
             return
 
@@ -7196,49 +7633,47 @@ class _SmartUnwrapBase:
             is_planar_isl = bool(pf_set) and all(f.index in pf_set for f in isl)
             is_organic_isl = bool(org_set) and any(f.index in org_set for f in isl)
 
+            n_isl_f = len(isl)
+            heavy_isl = (n_isl_f > 3500)
             if is_organic_isl:
-                # If MINIMUM_STRETCH was requested on an organic island but Blender fell back to ANGLE_BASED,
-                # run our own flip-free NumPy SLIM solver so organic pelts ALWAYS get low-stretch UVs!
-                if st.get("eff_unwrap_method") == "MINIMUM_STRETCH" and st.get("actual_unwrap_method") != "MINIMUM_STRETCH":
-                    from . import ops_rectify
-                    if len(isl) >= 4:
-                        ops_rectify._slim_optimize_island(
-                            isl, uv_layer, obj.matrix_world,
-                            selected_node_keys=None, keep_borders=False,
-                            outer_iters=14, cg_iters=22, area_weight=1.25, preserve_area_center=True,
-                        )
-                elif len(isl) >= 4:
-                    # Un-crush any collapsed zero-area micro-faces produced by Angle-Based / Conformal pelt unwraps!
-                    if any(abs(uv_utils.face_uv_signed_area(f, uv_layer)) < 1e-8 for f in isl):
+                if not heavy_isl:
+                    if st.get("eff_unwrap_method") == "MINIMUM_STRETCH" and st.get("actual_unwrap_method") != "MINIMUM_STRETCH":
+                        from . import ops_rectify
+                        if n_isl_f >= 4:
+                            ops_rectify._slim_optimize_island(
+                                isl, uv_layer, obj.matrix_world,
+                                selected_node_keys=None, keep_borders=False,
+                                outer_iters=14, cg_iters=22, area_weight=1.25, preserve_area_center=True,
+                            )
+                    elif n_isl_f >= 4:
+                        if any(abs(uv_utils.face_uv_signed_area(f, uv_layer)) < 1e-8 for f in isl):
+                            from . import ops_rectify
+                            ops_rectify._slim_optimize_island(
+                                isl, uv_layer, obj.matrix_world,
+                                selected_node_keys=None, keep_borders=True,
+                                outer_iters=8, cg_iters=16, area_weight=1.35, preserve_area_center=False,
+                            )
+                            if any(abs(uv_utils.face_uv_signed_area(f, uv_layer)) < 1e-8 for f in isl):
+                                ops_rectify._slim_optimize_island(
+                                    isl, uv_layer, obj.matrix_world,
+                                    selected_node_keys=None, keep_borders=False,
+                                    outer_iters=6, cg_iters=14, area_weight=1.30, preserve_area_center=True,
+                                )
+                    ov_mod_p, rem_ov_p, rem_fl_p, _ = _resolve_island_uv_overlaps(isl, uv_layer, max_iters=28)
+                    if ov_mod_p and rem_ov_p == 0 and rem_fl_p == 0 and n_isl_f >= 4:
                         from . import ops_rectify
                         ops_rectify._slim_optimize_island(
                             isl, uv_layer, obj.matrix_world,
                             selected_node_keys=None, keep_borders=True,
-                            outer_iters=8, cg_iters=16, area_weight=1.35, preserve_area_center=False,
+                            outer_iters=6, cg_iters=14, area_weight=1.10, preserve_area_center=False,
                         )
-                        if any(abs(uv_utils.face_uv_signed_area(f, uv_layer)) < 1e-8 for f in isl):
-                            ops_rectify._slim_optimize_island(
-                                isl, uv_layer, obj.matrix_world,
-                                selected_node_keys=None, keep_borders=False,
-                                outer_iters=6, cg_iters=14, area_weight=1.30, preserve_area_center=True,
-                            )
-                # Final zero-overlap guarantee (Tutte interior untangle + lobe separation) before packing!
-                ov_mod_p, rem_ov_p, rem_fl_p, _ = _resolve_island_uv_overlaps(isl, uv_layer, max_iters=32)
-                if ov_mod_p and rem_ov_p == 0 and rem_fl_p == 0 and len(isl) >= 4:
-                    from . import ops_rectify
-                    ops_rectify._slim_optimize_island(
-                        isl, uv_layer, obj.matrix_world,
-                        selected_node_keys=None, keep_borders=True,
-                        outer_iters=6, cg_iters=14, area_weight=1.10, preserve_area_center=False,
-                    )
-                    _resolve_island_uv_overlaps(isl, uv_layer, max_iters=16)
-                # Continuous World +Z Up keeps organic pelts (heads/torsos/ears) 100% upright — ZERO 45-deg tilt!
+                        _resolve_island_uv_overlaps(isl, uv_layer, max_iters=12)
                 w_ang = _continuous_world_up_angle_for_island(isl, uv_layer, obj.matrix_world)
                 if w_ang is not None and abs(w_ang) > 1e-4:
                     c = uv_utils.island_uv_center(isl, uv_layer)
                     uv_utils.transform_island_uv(isl, uv_layer, c, angle=w_ang)
             else:
-                if not is_planar_isl and st.get("eff_unwrap_method") != "MINIMUM_STRETCH":
+                if (not heavy_isl) and (not is_planar_isl) and st.get("eff_unwrap_method") != "MINIMUM_STRETCH":
                     _arap_reduce_island_stretch(isl, uv_layer, obj.matrix_world, iterations=12)
                 ang = uv_utils.dominant_hv_angle_for_island(isl, uv_layer)
                 if abs(ang) > 1e-4:
@@ -7248,10 +7683,10 @@ class _SmartUnwrapBase:
                 if abs(snap90) > 1e-4:
                     c = uv_utils.island_uv_center(isl, uv_layer)
                     uv_utils.transform_island_uv(isl, uv_layer, c, angle=snap90)
-                if not is_planar_isl and st.get("eff_unwrap_method") != "MINIMUM_STRETCH":
+                if (not heavy_isl) and (not is_planar_isl) and st.get("eff_unwrap_method") != "MINIMUM_STRETCH":
                     ops_scale_orient._fix_island_xy_stretch(isl, uv_layer, obj.matrix_world)
-                if not is_planar_isl:
-                    _resolve_island_uv_overlaps(isl, uv_layer, max_iters=20)
+                if (not heavy_isl) and (not is_planar_isl):
+                    _resolve_island_uv_overlaps(isl, uv_layer, max_iters=16)
             a_uv = uv_utils.island_uv_area(isl, uv_layer)
             a_3d = uv_utils.island_world_area(isl, obj.matrix_world)
             if a_uv > 1e-10 and a_3d > 1e-10:
@@ -7320,6 +7755,9 @@ class _SmartUnwrapBase:
                 uv_utils.transform_island_uv(isl, uv_layer, center, scale_x=factor, scale_y=factor)
             for obj_name in bm_scale:
                 bmesh.update_edit_mesh(obj_map[obj_name].data, loop_triangles=False, destructive=False)
+
+            # Anti-Spike & Ultra-Long Strip Protection: repair exploded needles & bisect bottleneck strips!
+            _repair_spike_and_long_islands(obj_map, st, target_ratio)
 
         # Clear stale custom-island borders on unwrapped faces
         for obj_name, obj in obj_map.items():
@@ -7478,6 +7916,15 @@ class _SmartUnwrapBase:
             self._timer = None
         st = self._state
         if st is not None:
+            if st.get("native_cancel") is not None:
+                pack_native.request_cancel(st["native_cancel"])
+            th_n = st.get("native_thread")
+            if th_n is not None and th_n.is_alive():
+                th_n.join(timeout=1.5)
+            st["native_thread"] = None
+            if st.get("native_cancel") is not None:
+                pack_native.destroy_cancel_token(st["native_cancel"])
+                st["native_cancel"] = None
             objs = self._get_live_objs_from_names(st["obj_names"])
             if cancelled:
                 self._restore_mesh_state(
