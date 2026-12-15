@@ -6564,13 +6564,73 @@ def _reproject_spike_island_box(isl, uv_layer, matrix_world, target_ratio, slot_
                 lp[uv_layer].uv.y = v * target_ratio
 
 
+def _island_world_bbox_diag(isl, matrix_world):
+    """Return true 3D world-space bounding-box diagonal of `isl`."""
+    x0 = y0 = z0 = float("inf")
+    x1 = y1 = z1 = float("-inf")
+    seen = set()
+    for f in isl:
+        for v in f.verts:
+            if v in seen:
+                continue
+            seen.add(v)
+            p = matrix_world @ v.co
+            if p.x < x0: x0 = p.x
+            if p.x > x1: x1 = p.x
+            if p.y < y0: y0 = p.y
+            if p.y > y1: y1 = p.y
+            if p.z < z0: z0 = p.z
+            if p.z > z1: z1 = p.z
+    if not seen:
+        return 0.0
+    return math.sqrt((x1 - x0) ** 2 + (y1 - y0) ** 2 + (z1 - z0) ** 2)
+
+
+def _is_whisker_or_micro_hair_shell(shell, matrix_world, total_scene_3d_area):
+    """
+    Detect tiny slender whisker / eyelash / hair-card loose shells (zero-seam planar projection!).
+    Returns `(True, best_plane_normal)` or `(False, None)`.
+    Never matches spherical eyeballs (which have low 3D aspect ratio and larger area).
+    """
+    n_f = len(shell)
+    if n_f == 0 or n_f > 48:
+        return False, None
+    s_area = sum(uv_utils.face_world_area(f, matrix_world) for f in shell)
+    if total_scene_3d_area > 1e-9 and s_area > total_scene_3d_area * 0.0018:
+        return False, None
+
+    pts = []
+    seen = set()
+    for f in shell:
+        for v in f.verts:
+            if v not in seen:
+                seen.add(v)
+                p = matrix_world @ v.co
+                pts.append((p.x, p.y, p.z))
+    if len(pts) < 3:
+        return True, Vector((0.0, 0.0, 1.0))
+
+    arr = np.asarray(pts, dtype=np.float64)
+    centered = arr - arr.mean(axis=0)
+    cov = (centered.T @ centered) / float(len(pts))
+    evals, evecs = np.linalg.eigh(cov)
+    s0 = math.sqrt(max(float(evals[2]), 1e-14))
+    s1 = math.sqrt(max(float(evals[1]), 1e-14))
+    # Whiskers / hair cards are elongated needles (s0 / s1 >= 2.8) OR tiny <= 16-face cards!
+    if n_f <= 16 or (s0 / s1) >= 2.8:
+        n_vec = Vector((float(evecs[0, 0]), float(evecs[1, 0]), float(evecs[2, 0])))
+        n_hat = n_vec.normalized() if n_vec.length > 1e-9 else Vector((0.0, 0.0, 1.0))
+        return True, n_hat
+    return False, None
+
+
 def _repair_spike_and_long_islands(obj_map, st, target_ratio):
     """
-    Anti-Spike & Anti-Needle Protection right before packing (prevents the 6% coverage collapse!):
-      1. Detects and repairs exploded/needle UV islands (NaN/Inf, zero area, empty bbox > 22x UV area
-         with aspect > 5, or single-edge UV stretch > 14x island median).
-      2. Bisects legitimately ultra-long thin strips (aspect >= 5.2 and world length > 0.78 * sqrt(total_3d_area))
-         cleanly along their long UV axis into compact segments so uniform packing stays high-coverage!
+    Bulletproof Anti-Spike & Anti-Needle Protection right before packing (kills the 6% coverage collapse!):
+      1. Compares EVERY island's UV span against its true 3D physical bounding diameter (`d3d * target_ratio`):
+         catches exploded 1-face/multi-face needles, collapsed whiskers, NaN/Inf coords, and severe
+         pinch spikes regardless of orientation or polygon count -> reprojects cleanly at 1:1 world scale!
+      2. Bisects legitimately ultra-long thin strips cleanly along their long UV axis.
     """
     total_3d = max(st.get("total_scene_3d_area", 0.0), 1e-10)
     scene_side = math.sqrt(total_3d)
@@ -6590,10 +6650,9 @@ def _repair_spike_and_long_islands(obj_map, st, target_ratio):
         for isl in islands:
             if t_idxs is not None:
                 isl = [f for f in isl if f.index in t_idxs]
-            if len(isl) < 2:
+            if not isl:
                 continue
 
-            # 1. Inspect bounds, area, non-finite coords, and per-edge UV/3D spike ratio
             has_bad_float = False
             u0 = float("inf"); v0 = float("inf"); u1 = float("-inf"); v1 = float("-inf")
             edge_ratios = []
@@ -6615,9 +6674,9 @@ def _repair_spike_and_long_islands(obj_map, st, target_ratio):
                         lp_n = lps[(k + 1) % m]
                         uv_n = lp_n[uv_layer].uv
                         duv = math.hypot(uv_n.x - uv.x, uv_n.y - uv.y)
-                        d3d = ((obj.matrix_world @ lp_n.vert.co) - (obj.matrix_world @ lps[k].vert.co)).length
-                        if d3d > 1e-7 and duv > 1e-9:
-                            edge_ratios.append(duv / d3d)
+                        d3d_e = ((obj.matrix_world @ lp_n.vert.co) - (obj.matrix_world @ lps[k].vert.co)).length
+                        if d3d_e > 1e-7 and duv > 1e-9:
+                            edge_ratios.append(duv / d3d_e)
                 if has_bad_float:
                     break
 
@@ -6629,16 +6688,24 @@ def _repair_spike_and_long_islands(obj_map, st, target_ratio):
 
             a_uv = 0.0 if has_bad_float else uv_utils.island_uv_area(isl, uv_layer)
             a_3d = uv_utils.island_world_area(isl, obj.matrix_world)
+            d_3d = _island_world_bbox_diag(isl, obj.matrix_world)
             bbox_ratio = (w * h) / max(a_uv, 1e-12) if not has_bad_float else 1e9
 
             is_spike = has_bad_float or (a_uv <= 1e-10 and a_3d > 1e-8)
-            if (not is_spike) and bbox_ratio > 22.0 and aspect > 5.0:
+            # Linear 3D-vs-UV guard: NO healthy island can stretch > 3.2x beyond its true 3D physical diameter!
+            if (not is_spike) and d_3d > 1e-7 and target_ratio > 1e-9:
+                if long_s > max(3.2 * d_3d * target_ratio, 0.015 * scene_side * target_ratio):
+                    is_spike = True
+            # Global dominance guard: a tiny-area island (< 3% of mesh area) can NEVER span > 65% of the whole tile!
+            if (not is_spike) and a_3d < total_3d * 0.03 and long_s > scene_side * target_ratio * 0.65:
+                is_spike = True
+            if (not is_spike) and bbox_ratio > 20.0 and aspect > 4.5:
                 is_spike = True
             if (not is_spike) and len(edge_ratios) >= 8:
                 edge_ratios.sort()
                 med_r = edge_ratios[len(edge_ratios) // 2]
                 max_r = edge_ratios[-1]
-                if med_r > 1e-8 and max_r > med_r * 14.0 and (long_s * math.sqrt(a_3d / max(a_uv, 1e-12))) > scene_side * 0.60:
+                if med_r > 1e-8 and max_r > med_r * 12.0 and long_s > scene_side * target_ratio * 0.45:
                     is_spike = True
 
             if is_spike:
@@ -6657,7 +6724,6 @@ def _repair_spike_and_long_islands(obj_map, st, target_ratio):
                     lo_ax = u0 if use_u else v0
                     span_ax = max(long_s, 1e-7)
                     step_ax = span_ax / float(n_segs)
-                    # Shift each segment slightly apart in UV so the packer sees `n_segs` compact islands!
                     sep = max(short_s * 1.5, 0.05)
                     for f in isl:
                         vals = [lp[uv_layer].uv.x if use_u else lp[uv_layer].uv.y for lp in f.loops]
@@ -6994,6 +7060,10 @@ class _SmartUnwrapBase:
                 target_edges = {e for f in target_faces for e in f.edges}
                 for e in target_edges:
                     e.seam = False
+                if not any_face_selected:
+                    for e in bm.edges:
+                        if not e.link_faces and e.seam:
+                            e.seam = False
                 for shell in _split_loose_shells(target_faces):
                     shell_queue.append((obj.name, [f.index for f in shell]))
                 total_scene_3d_area += sum(uv_utils.face_world_area(f, obj.matrix_world) for f in target_faces)
@@ -7179,6 +7249,12 @@ class _SmartUnwrapBase:
                     n_f = len(bm.faces)
                     shell = [bm.faces[i] for i in fidxs if 0 <= i < n_f and not bm.faces[i].hide]
                     if not shell:
+                        continue
+                    is_whisk, w_norm = _is_whisker_or_micro_hair_shell(
+                        shell, obj.matrix_world, st["total_scene_3d_area"]
+                    )
+                    if is_whisk:
+                        st["planar_shells_info"][obj_name].append(([f.index for f in shell], w_norm.copy()))
                         continue
                     p_faces, a_faces = _read_control_zone_faces(bm, shell)
                     arrs = _extract_shell_native_arrays(shell, obj.matrix_world, p_faces, a_faces)
@@ -7751,8 +7827,14 @@ class _SmartUnwrapBase:
                 if not isl:
                     continue
                 factor = target_ratio / math.sqrt(a_uv / a_3d)
-                center = uv_utils.island_uv_center(isl, uv_layer)
-                uv_utils.transform_island_uv(isl, uv_layer, center, scale_x=factor, scale_y=factor)
+                u0_s, v0_s, u1_s, v1_s = uv_utils.island_uv_bounds(isl, uv_layer)
+                duv_s = math.hypot(u1_s - u0_s, v1_s - v0_s)
+                d3d_s = _island_world_bbox_diag(isl, obj.matrix_world)
+                if (not math.isfinite(factor)) or (d3d_s > 1e-7 and duv_s * factor > max(d3d_s * target_ratio * 3.0, 1e-4)):
+                    _reproject_spike_island_box(isl, uv_layer, obj.matrix_world, target_ratio, slot_offset_u=800.0)
+                else:
+                    center = uv_utils.island_uv_center(isl, uv_layer)
+                    uv_utils.transform_island_uv(isl, uv_layer, center, scale_x=factor, scale_y=factor)
             for obj_name in bm_scale:
                 bmesh.update_edit_mesh(obj_map[obj_name].data, loop_triangles=False, destructive=False)
 
