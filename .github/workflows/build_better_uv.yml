@@ -5,6 +5,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build-native:
     strategy:
@@ -14,7 +17,7 @@ jobs:
           - os: windows-latest
             artifact: bin-windows-x64
             bin_file: better_uv_pack_win_x64.dll
-          - os: macos-14
+          - os: macos-latest
             artifact: bin-macos-arm64
             bin_file: better_uv_pack_macos_arm64.dylib
           - os: ubuntu-latest
@@ -24,6 +27,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 1
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -51,6 +57,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 1
 
       - name: Download all compiled native binaries
         uses: actions/download-artifact@v4
@@ -73,4 +82,3 @@ jobs:
         with:
           name: better_uv-v3.0.0-native-all
           path: better_uv-v3.0.0-native-all.zip
-
