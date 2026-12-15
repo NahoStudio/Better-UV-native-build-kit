@@ -4,6 +4,12 @@ on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
+    inputs:
+      skip_macos:
+        description: "Salta temporaneamente macOS (evita la coda runner Apple)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -17,13 +23,23 @@ jobs:
           - os: windows-latest
             artifact: bin-windows-x64
             bin_file: better_uv_pack_win_x64.dll
+            timeout: 15
+            optional: false
           - os: macos-latest
             artifact: bin-macos-arm64
             bin_file: better_uv_pack_macos_arm64.dylib
+            # Temporaneo: 1 minuto di esecuzione (da rimuovere prima del rilascio finale)
+            timeout: 1
+            optional: true
           - os: ubuntu-latest
             artifact: bin-linux-x64
             bin_file: better_uv_pack_linux_x64.so
+            timeout: 15
+            optional: false
+    if: ${{ !(matrix.os == 'macos-latest' && inputs.skip_macos == true) }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ matrix.timeout }}
+    continue-on-error: ${{ matrix.optional }}
     steps:
       - name: Clone repository (SHA-256 & SHA-1 safe)
         shell: bash
@@ -31,35 +47,49 @@ jobs:
           git clone --depth 1 --branch "${{ github.ref_name }}" "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" repo
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.11'
 
       - name: Configure CMake
         run: cmake -S repo/native_packer -B build -DCMAKE_BUILD_TYPE=Release
 
-      - name: Build Native Packer
+      - name: Build Native Packer & Unwrap Engine
         run: cmake --build build --config Release
 
       - name: Verify Native Binary via Python ctypes
-        run: python -c "import sys; sys.path.insert(0, 'repo/better_uv'); import pack_native; assert pack_native.is_native_available(), pack_native.get_engine_detail_text(); print('VERIFIED:', pack_native.get_engine_status_label(), '|', pack_native.get_engine_detail_text())"
+        run: python -c "import sys; sys.path.insert(0, 'repo/better_uv'); import pack_native; assert pack_native.is_native_available(), pack_native.get_engine_detail_text(); assert pack_native.has_native_unwrap(), 'Missing native unwrap'; print('VERIFIED:', pack_native.get_engine_status_label(), '|', pack_native.get_engine_detail_text())"
 
       - name: Upload Platform Binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: ${{ matrix.artifact }}
           path: repo/better_uv/bin/${{ matrix.bin_file }}
 
+      - name: Package Ready-to-Install Windows Extension ZIP
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: |
+          python -c "import shutil; shutil.make_archive('better_uv-v1.0.0-windows', 'zip', 'repo/better_uv')"
+
+      - name: Upload Windows Extension ZIP
+        if: matrix.os == 'windows-latest'
+        uses: actions/upload-artifact@v6
+        with:
+          name: better_uv-v1.0.0-windows
+          path: better_uv-v1.0.0-windows.zip
+
   package-extension:
     needs: build-native
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Clone repository (SHA-256 & SHA-1 safe)
         run: |
           git clone --depth 1 --branch "${{ github.ref_name }}" "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" repo
 
       - name: Download all compiled native binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v6
         with:
           path: downloaded_bins
 
@@ -72,10 +102,10 @@ jobs:
       - name: Package Blender 5.0+ Extension ZIP (All Platforms)
         run: |
           cd repo/better_uv
-          zip -r ../../better_uv-v3.0.0-native-all.zip . -x "*.pyc" "__pycache__/*"
+          zip -r ../../better_uv-v1.0.0-native-all.zip . -x "*.pyc" "__pycache__/*"
 
       - name: Upload Ready-to-Install Blender Extension ZIP
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: better_uv-v1.0.0-native-all
           path: better_uv-v1.0.0-native-all.zip
