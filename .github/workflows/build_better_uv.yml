@@ -1,0 +1,75 @@
+name: Build Better UV (Windows + macOS + Linux)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: bin-windows-x64
+            bin_file: better_uv_pack_win_x64.dll
+          - os: macos-14
+            artifact: bin-macos-arm64
+            bin_file: better_uv_pack_macos_arm64.dylib
+          - os: ubuntu-latest
+            artifact: bin-linux-x64
+            bin_file: better_uv_pack_linux_x64.so
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Configure CMake
+        run: cmake -S native_packer -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build Native Packer
+        run: cmake --build build --config Release
+
+      - name: Verify Native Binary via Python ctypes
+        run: python -c "import sys; sys.path.insert(0, 'better_uv'); import pack_native; assert pack_native.is_native_available(), pack_native.get_engine_detail_text(); print('VERIFIED:', pack_native.get_engine_status_label(), '|', pack_native.get_engine_detail_text())"
+
+      - name: Upload Platform Binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: better_uv/bin/${{ matrix.bin_file }}
+
+  package-extension:
+    needs: build-native
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all compiled native binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: downloaded_bins
+
+      - name: Bundle binaries into better_uv/bin/
+        run: |
+          mkdir -p better_uv/bin
+          find downloaded_bins -type f \( -name "*.dll" -o -name "*.dylib" -o -name "*.so" \) -exec cp -v {} better_uv/bin/ \;
+          ls -lh better_uv/bin/
+
+      - name: Package Blender 5.0+ Extension ZIP (All Platforms)
+        run: |
+          cd better_uv
+          zip -r ../better_uv-v3.0.0-native-all.zip . -x "*.pyc" "__pycache__/*"
+
+      - name: Upload Ready-to-Install Blender Extension ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: better_uv-v3.0.0-native-all
+          path: better_uv-v3.0.0-native-all.zip
