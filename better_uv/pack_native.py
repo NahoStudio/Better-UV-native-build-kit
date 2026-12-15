@@ -18,6 +18,7 @@ BUV_CAP_CPU_MT = 1 << 0
 BUV_CAP_VULKAN_GPU = 1 << 1
 BUV_CAP_VULKAN_SW = 1 << 2
 BUV_CAP_UNWRAP_NATIVE = 1 << 3
+BUV_CAP_SEAM_GNN = 1 << 4
 
 BUV_FLAG_ALLOW_ROTATE = 1 << 0
 BUV_FLAG_KEEP_SCALE = 1 << 1
@@ -237,6 +238,43 @@ class _NativeEngineLoader:
                 ]
                 lib.buv_unwrap_compute_seams.restype = ctypes.c_int32
 
+            if hasattr(lib, "buv_unwrap_load_seam_model"):
+                lib.buv_unwrap_load_seam_model.argtypes = [ctypes.c_char_p]
+                lib.buv_unwrap_load_seam_model.restype = ctypes.c_int32
+            if hasattr(lib, "buv_unwrap_has_seam_model"):
+                lib.buv_unwrap_has_seam_model.argtypes = []
+                lib.buv_unwrap_has_seam_model.restype = ctypes.c_int32
+            if hasattr(lib, "buv_unwrap_extract_features"):
+                lib.buv_unwrap_extract_features.argtypes = [
+                    ctypes.POINTER(ctypes.c_double),
+                    ctypes.c_int32,
+                    ctypes.POINTER(ctypes.c_int32),
+                    ctypes.POINTER(ctypes.c_int32),
+                    ctypes.c_int32,
+                    ctypes.POINTER(ctypes.c_int32),
+                    ctypes.POINTER(ctypes.c_uint8),
+                    ctypes.c_int32,
+                    ctypes.POINTER(ctypes.c_float),
+                    ctypes.POINTER(ctypes.c_uint8),
+                    ctypes.POINTER(ctypes.c_int32),
+                    ctypes.POINTER(ctypes.c_int32),
+                    ctypes.POINTER(ctypes.c_int32),
+                    ctypes.c_int32,
+                    ctypes.POINTER(ctypes.c_float),
+                ]
+                lib.buv_unwrap_extract_features.restype = ctypes.c_int32
+
+            # Auto-load neural Edge-GNN weights (`better_uv_seam_net.bin`) from bin/ if present!
+            if hasattr(lib, "buv_unwrap_load_seam_model"):
+                for md in search_dirs:
+                    mp = os.path.join(md, "better_uv_seam_net.bin")
+                    if os.path.isfile(mp):
+                        try:
+                            lib.buv_unwrap_load_seam_model(mp.encode("utf-8"))
+                        except Exception:
+                            pass
+                        break
+
             buf = ctypes.create_string_buffer(256)
             caps = int(lib.buv_get_capabilities(buf, 256))
             self._lib = lib
@@ -317,7 +355,8 @@ def get_engine_status_label(mode="AUTO"):
 
 def get_engine_detail_text():
     if _LOADER.ensure_loaded():
-        return f"{_LOADER.engine_name} ({os.path.basename(_LOADER._lib_path)})"
+        gnn_tag = " [GNN Loaded]" if has_seam_gnn() else " [GNN Ready]"
+        return f"{_LOADER.engine_name}{gnn_tag} ({os.path.basename(_LOADER._lib_path)})"
     return _LOADER.error_message or "Python/NumPy fallback active"
 
 
@@ -648,3 +687,104 @@ def unwrap_compute_seams_native(
     if not stats_dict["success"]:
         return False, None, None, None, stats_dict
     return True, out_seam, out_planar, out_pnorm, stats_dict
+
+
+def load_seam_model(filepath):
+    """Load a trained `better_uv_seam_net.bin` (BUVS v1) Edge-GNN model into the C++17 engine."""
+    lib = _LOADER.lib
+    if lib is None or not hasattr(lib, "buv_unwrap_load_seam_model") or not filepath:
+        return False
+    return bool(lib.buv_unwrap_load_seam_model(str(filepath).encode("utf-8")))
+
+
+def has_seam_gnn():
+    """Return True if the C++17 Edge-GNN neural seam predictor has weights loaded."""
+    lib = _LOADER.lib
+    if lib is None or not hasattr(lib, "buv_unwrap_has_seam_model"):
+        return False
+    return bool(lib.buv_unwrap_has_seam_model())
+
+
+def extract_unwrap_features_native(
+    verts_xyz,
+    face_vert_offsets,
+    face_vert_indices,
+    edge_verts,
+    edge_sharp=None,
+    compute_probs=False,
+):
+    """
+    Extract exact 16 pose/scale-invariant intrinsic edge features + Loop/Star edge graph
+    directly from the C++17 DLL (100% zero train/inference feature skew!).
+    Returns dict `{feats, is_manifold, loop_nbs, star_offsets, star_indices, probs}` or None.
+    """
+    lib = _LOADER.lib
+    if lib is None or not hasattr(lib, "buv_unwrap_extract_features"):
+        return None
+    import numpy as np
+
+    v_arr = np.ascontiguousarray(verts_xyz, dtype=np.float64).reshape(-1)
+    nv = v_arr.size // 3
+    fo_arr = np.ascontiguousarray(face_vert_offsets, dtype=np.int32).reshape(-1)
+    fi_arr = np.ascontiguousarray(face_vert_indices, dtype=np.int32).reshape(-1)
+    nf = max(0, fo_arr.size - 1)
+    ev_arr = np.ascontiguousarray(edge_verts, dtype=np.int32).reshape(-1)
+    ne = ev_arr.size // 2
+    if nv <= 0 or nf <= 0 or ne <= 0:
+        return None
+    es_arr = (
+        np.ascontiguousarray(edge_sharp, dtype=np.uint8).reshape(-1)
+        if edge_sharp is not None
+        else np.zeros(ne, dtype=np.uint8)
+    )
+
+    # Pass 1: query required star_indices size + populate fixed-size arrays
+    feats = np.zeros((ne, 16), dtype=np.float32)
+    is_man = np.zeros(ne, dtype=np.uint8)
+    loop_nbs = np.full((ne, 2), -1, dtype=np.int32)
+    star_off = np.zeros(ne + 1, dtype=np.int32)
+    probs = np.zeros(ne, dtype=np.float32) if compute_probs else None
+
+    # Pre-allocate generous buffer (14 * ne) to finish in 1 single C++ pass!
+    cap = max(64, ne * 16)
+    star_idx = np.zeros(cap, dtype=np.int32)
+    req = int(lib.buv_unwrap_extract_features(
+        v_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), nv,
+        fo_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        fi_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), nf,
+        ev_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        es_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), ne,
+        feats.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        is_man.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        loop_nbs.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        star_off.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        star_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), cap,
+        probs.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if probs is not None else None,
+    ))
+    if req < 0:
+        return None
+    if req > cap:
+        star_idx = np.zeros(req, dtype=np.int32)
+        req = int(lib.buv_unwrap_extract_features(
+            v_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), nv,
+            fo_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            fi_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), nf,
+            ev_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            es_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), ne,
+            feats.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            is_man.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            loop_nbs.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            star_off.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            star_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), req,
+            probs.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if probs is not None else None,
+        ))
+        if req < 0:
+            return None
+    return {
+        "feats": feats,
+        "is_manifold": is_man,
+        "loop_nbs": loop_nbs,
+        "star_offsets": star_off,
+        "star_indices": star_idx[:req].copy(),
+        "probs": probs,
+    }
