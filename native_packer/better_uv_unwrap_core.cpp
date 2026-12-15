@@ -63,6 +63,13 @@ static inline uint64_t edge_key(int32_t a, int32_t b) {
     return (static_cast<uint64_t>(lo) << 32) | static_cast<uint64_t>(hi);
 }
 
+static inline uint64_t pack_grid_cell(int gx, int gy, int gz) {
+    uint64_t x = static_cast<uint64_t>(gx + 524288) & 0xFFFFFULL;
+    uint64_t y = static_cast<uint64_t>(gy + 524288) & 0xFFFFFULL;
+    uint64_t z = static_cast<uint64_t>(gz + 524288) & 0xFFFFFULL;
+    return (x << 40) | (y << 20) | z;
+}
+
 // ============================================================================
 // FAST 3x3 SYMMETRIC EIGENSOLVER (JACOBI) FOR PCA AXES
 // ============================================================================
@@ -244,7 +251,6 @@ struct FastBvh {
         return tmx >= std::max(0.0, tmin) && tmin <= tmax;
     }
 
-    // Returns closest hit distance in (0, max_dist], or -1.0 if no hit.
     double ray_cast(const Vec3& orig, const Vec3& dir, double max_dist) const {
         if (nodes.empty()) return -1.0;
         Vec3 inv_d{
@@ -296,7 +302,7 @@ struct FastBvh {
 // ============================================================================
 struct EdgeInfo {
     int32_t v0 = -1, v1 = -1;
-    int32_t f0 = -1, f1 = -1; // f1 == -1 if boundary edge
+    int32_t f0 = -1, f1 = -1;
     double length = 0.0;
     double dihedral = 0.0;
     double ao = 0.0;
@@ -329,24 +335,39 @@ struct UnwrapMesh {
     double total_area = 0.0;
 
     std::vector<EdgeInfo> edges;
-    std::vector<std::vector<std::pair<int32_t, int32_t>>> f_adj; // f -> [(nb_f, e_idx)]
-    std::vector<std::vector<std::pair<int32_t, int32_t>>> v_adj; // v -> [(nb_v, e_idx)]
-    std::vector<std::vector<int32_t>> f_edges;                   // f -> [e_idx]
-    std::vector<std::vector<int32_t>> v_faces;                   // v -> [f_idx]
+    std::vector<std::vector<std::pair<int32_t, int32_t>>> f_adj;
+    std::vector<std::vector<std::pair<int32_t, int32_t>>> v_adj;
+    std::vector<std::vector<int32_t>> f_edges;
+    std::vector<std::vector<int32_t>> v_faces;
 
     Vec3 bmin{1e30, 1e30, 1e30}, bmax{-1e30, -1e30, -1e30}, bmid{0, 0, 0}, bspan{1, 1, 1};
     double diag = 1.0;
 
     bool is_organic = false;
-    bool is_x_sym = false;
-    double plane_x = 0.0;
-    double back_y_sign = 1.0;
+    bool is_sym = false;
+    int sym_axis = 0;      // 0 = X-symmetric (left-right along X, nose-tail along Y), 1 = Y-symmetric (left-right along Y, nose-tail along X)
+    double sym_plane = 0.0;
+    double back_long_sign = 1.0; // +1 or -1 along the longitudinal axis (1 - sym_axis)
     double seam_side_sign = 1.0;
     bool use_ao = true;
     bool cut_internal = true;
 
     FastBvh bvh;
     bool bvh_ready = false;
+
+    inline double sym_coord(const Vec3& p) const { return (sym_axis == 0) ? p.x : p.y; }
+    inline double long_coord(const Vec3& p) const { return (sym_axis == 0) ? p.y : p.x; }
+    inline double sym_span() const { return (sym_axis == 0) ? bspan.x : bspan.y; }
+    inline double long_span() const { return (sym_axis == 0) ? bspan.y : bspan.x; }
+    inline double long_mid() const { return (sym_axis == 0) ? bmid.y : bmid.x; }
+    inline Vec3 make_dir_sym_long_z(double s_c, double l_c, double z_c) const {
+        return (sym_axis == 0) ? Vec3{s_c, l_c, z_c} : Vec3{l_c, s_c, z_c};
+    }
+    inline Vec3 mirror_pt(const Vec3& p) const {
+        return (sym_axis == 0)
+            ? Vec3{2.0 * sym_plane - p.x, p.y, p.z}
+            : Vec3{p.x, 2.0 * sym_plane - p.y, p.z};
+    }
 
     bool build(
         const double* verts_xyz, int32_t nv,
@@ -420,7 +441,6 @@ struct UnwrapMesh {
             total_area += asum;
         }
 
-        // Build sorted edge lookup table for O(E log E) manifold linking
         edges.resize(E);
         v_adj.resize(V);
         std::vector<std::pair<uint64_t, int32_t>> key_to_e(E);
@@ -459,7 +479,7 @@ struct UnwrapMesh {
                     f_edges[f].push_back(ei);
                     if (edge_fcount[ei] == 0) { edges[ei].f0 = f; edge_fcount[ei] = 1; }
                     else if (edge_fcount[ei] == 1) { edges[ei].f1 = f; edge_fcount[ei] = 2; }
-                    else { edge_fcount[ei] = 3; } // non-manifold > 2 faces
+                    else { edge_fcount[ei] = 3; }
                 }
             }
         }
@@ -521,68 +541,84 @@ struct UnwrapMesh {
     }
 
     void detect_symmetry_and_back() {
-        plane_x = (std::fabs(bmid.x) <= diag * 0.015) ? 0.0 : bmid.x;
-        is_x_sym = false;
+        sym_axis = 0;
+        sym_plane = (std::fabs(bmid.x) <= diag * 0.015) ? 0.0 : bmid.x;
+        is_sym = false;
+
         if (V >= 24) {
             double tol = std::max(1e-4, diag * 0.035);
             double inv_c = 1.0 / tol;
             std::unordered_map<uint64_t, std::vector<int32_t>> grid;
             grid.reserve(V);
-            auto pack_cell = [](int gx, int gy, int gz) -> uint64_t {
-                uint64_t x = static_cast<uint64_t>(gx + 524288) & 0xFFFFFULL;
-                uint64_t y = static_cast<uint64_t>(gy + 524288) & 0xFFFFFULL;
-                uint64_t z = static_cast<uint64_t>(gz + 524288) & 0xFFFFFULL;
-                return (x << 40) | (y << 20) | z;
-            };
             for (int32_t v = 0; v < V; ++v) {
                 const Vec3& p = verts[v];
                 int gx = static_cast<int>(std::floor(p.x * inv_c));
                 int gy = static_cast<int>(std::floor(p.y * inv_c));
                 int gz = static_cast<int>(std::floor(p.z * inv_c));
-                grid[pack_cell(gx, gy, gz)].push_back(v);
+                grid[pack_grid_cell(gx, gy, gz)].push_back(v);
             }
             int step = std::max(1, V / 240);
-            int tested = 0, hits = 0;
             double tol2 = tol * tol;
-            double two_px = 2.0 * plane_x;
-            for (int32_t v = 0; v < V; v += step) {
-                ++tested;
-                Vec3 m{two_px - verts[v].x, verts[v].y, verts[v].z};
-                int gx = static_cast<int>(std::floor(m.x * inv_c));
-                int gy = static_cast<int>(std::floor(m.y * inv_c));
-                int gz = static_cast<int>(std::floor(m.z * inv_c));
-                bool ok = false;
-                for (int dx = -1; dx <= 1 && !ok; ++dx)
-                    for (int dy = -1; dy <= 1 && !ok; ++dy)
-                        for (int dz = -1; dz <= 1 && !ok; ++dz) {
-                            auto it = grid.find(pack_cell(gx + dx, gy + dy, gz + dz));
-                            if (it == grid.end()) continue;
-                            for (int32_t q : it->second) {
-                                if ((verts[q] - m).len2() <= tol2) { ok = true; break; }
+
+            auto test_axis = [&](int ax, double plane_val) -> double {
+                int tested = 0, hits = 0;
+                double two_p = 2.0 * plane_val;
+                for (int32_t v = 0; v < V; v += step) {
+                    ++tested;
+                    Vec3 m = (ax == 0)
+                        ? Vec3{two_p - verts[v].x, verts[v].y, verts[v].z}
+                        : Vec3{verts[v].x, two_p - verts[v].y, verts[v].z};
+                    int gx = static_cast<int>(std::floor(m.x * inv_c));
+                    int gy = static_cast<int>(std::floor(m.y * inv_c));
+                    int gz = static_cast<int>(std::floor(m.z * inv_c));
+                    bool ok = false;
+                    for (int dx = -1; dx <= 1 && !ok; ++dx)
+                        for (int dy = -1; dy <= 1 && !ok; ++dy)
+                            for (int dz = -1; dz <= 1 && !ok; ++dz) {
+                                auto it = grid.find(pack_grid_cell(gx + dx, gy + dy, gz + dz));
+                                if (it == grid.end()) continue;
+                                for (int32_t q : it->second) {
+                                    if ((verts[q] - m).len2() <= tol2) { ok = true; break; }
+                                }
                             }
-                        }
-                if (ok) ++hits;
+                    if (ok) ++hits;
+                }
+                return tested > 0 ? (static_cast<double>(hits) / tested) : 0.0;
+            };
+
+            double px = (std::fabs(bmid.x) <= diag * 0.015) ? 0.0 : bmid.x;
+            double py = (std::fabs(bmid.y) <= diag * 0.015) ? 0.0 : bmid.y;
+            double sx = test_axis(0, px);
+            double sy = test_axis(1, py);
+            if (sx >= 0.68 || sy >= 0.68) {
+                is_sym = true;
+                // Prefer X-axis on ties (Blender Front=-Y standard), else choose the cleaner symmetry axis!
+                if (sy > sx + 0.06) {
+                    sym_axis = 1;
+                    sym_plane = py;
+                } else {
+                    sym_axis = 0;
+                    sym_plane = px;
+                }
             }
-            is_x_sym = (tested > 0) && (static_cast<double>(hits) / tested >= 0.70);
         }
 
-        // Default Blender convention: Front = -Y, Back = +Y (+1.0)
-        back_y_sign = (seam_side_sign < 0.0) ? -1.0 : 1.0;
-        double sum_ay = 0.0; int cnt_a = 0;
-        double sum_py = 0.0; int cnt_p = 0;
+        back_long_sign = (seam_side_sign < 0.0) ? -1.0 : 1.0;
+        double sum_a = 0.0; int cnt_a = 0;
+        double sum_p = 0.0; int cnt_p = 0;
         for (int32_t f = 0; f < F; ++f) {
-            if (face_zone[f] == 2) { sum_ay += face_center[f].y; ++cnt_a; }
-            else if (face_zone[f] == 1) { sum_py += face_center[f].y; ++cnt_p; }
+            if (face_zone[f] == 2) { sum_a += long_coord(face_center[f]); ++cnt_a; }
+            else if (face_zone[f] == 1) { sum_p += long_coord(face_center[f]); ++cnt_p; }
         }
-        if (cnt_a > 0 && std::fabs(sum_ay / cnt_a - bmid.y) > bspan.y * 0.08) {
-            back_y_sign = (sum_ay / cnt_a >= bmid.y) ? 1.0 : -1.0;
-        } else if (cnt_p > 0 && std::fabs(sum_py / cnt_p - bmid.y) > bspan.y * 0.08) {
-            back_y_sign = (sum_py / cnt_p >= bmid.y) ? -1.0 : 1.0;
+        if (cnt_a > 0 && std::fabs(sum_a / cnt_a - long_mid()) > long_span() * 0.08) {
+            back_long_sign = (sum_a / cnt_a >= long_mid()) ? 1.0 : -1.0;
+        } else if (cnt_p > 0 && std::fabs(sum_p / cnt_p - long_mid()) > long_span() * 0.08) {
+            back_long_sign = (sum_p / cnt_p >= long_mid()) ? -1.0 : 1.0;
         }
     }
 
     void compute_ao_enc_sdf_mt(int n_threads, const void* cancel_tok) {
-        // 1. Always compute fast O(V + F) Laplacian vertex concavity (works even at 200k+ faces!)
+        // 1. Fast O(V + F) Laplacian vertex concavity
         std::vector<Vec3> v_nrm(V, {0, 0, 0});
         for (int32_t f = 0; f < F; ++f) {
             Vec3 wn = face_normal[f] * std::max(face_area[f], 1e-10);
@@ -603,7 +639,6 @@ struct UnwrapMesh {
             double mel = std::max(avg_l * inv_k, 1e-6);
             v_occ[v] = clamp01((lap.dot(nh) / mel) * 1.55);
         }
-        // 1 smoothing pass
         std::vector<double> v_occ2(V, 0.0);
         for (int32_t v = 0; v < V; ++v) {
             if (v_adj[v].empty()) { v_occ2[v] = v_occ[v]; continue; }
@@ -613,7 +648,7 @@ struct UnwrapMesh {
         }
         v_occ.swap(v_occ2);
 
-        // 2. Multi-threaded BVH raytraced AO + Enclosure + SDF (up to 120k faces, auto-scaled ray budget!)
+        // 2. Multi-threaded BVH raytraced AO + Enclosure + SDF (up to 120k faces)
         const bool do_bvh = (F <= 120000) && (use_ao || cut_internal || is_organic);
         std::vector<double> ray_ao(F, -1.0);
         if (do_bvh && !buv_internal::is_cancelled(cancel_tok)) {
@@ -714,7 +749,6 @@ struct UnwrapMesh {
             }
         }
 
-        // Combine & 1-ring smooth AO / Enc / SDF
         std::vector<double> raw_ao(F, 0.0);
         for (int32_t f = 0; f < F; ++f) {
             double geo = 0.0;
@@ -771,7 +805,7 @@ struct UnwrapMesh {
         double ao_b = use_ao ? std::max(0.18, 1.0 - 0.82 * ed.ao) : 1.0;
         double zone_b = edge_zone_mult(e);
         Vec3 mid = (verts[ed.v0] + verts[ed.v1]) * 0.5;
-        double side_b = 1.0 - 0.25 * back_y_sign * ((mid.y - bmid.y) / bspan.y);
+        double side_b = 1.0 - 0.25 * back_long_sign * ((long_coord(mid) - long_mid()) / long_span());
         double bot_b = 1.0 + 0.12 * ((mid.z - bmid.z) / bspan.z);
         return std::max(1e-5, len * sharp_b * ang_b * conc_b * ao_b * zone_b * side_b * bot_b);
     }
@@ -807,14 +841,12 @@ struct UnwrapMesh {
 
         std::vector<uint8_t> v_seen(V, 0);
         std::vector<uint8_t> e_seen(E, 0);
-        // Directed boundary half-edges: (u -> v, e)
         struct BHE { int32_t u, v, e; };
         std::vector<BHE> bhes;
         bhes.reserve(comp.size() * 2);
 
-        // Local vert-face adjacency via uncut internal edges for exact topological vertex count (chi!)
         std::unordered_map<int32_t, std::vector<int32_t>> vf_map;
-        std::unordered_map<uint64_t, std::vector<int32_t>> v_fadj; // (v << 32 | f) -> neighbor f
+        std::unordered_map<uint64_t, std::vector<int32_t>> v_fadj;
 
         for (int32_t f : comp) {
             int32_t s = f_off[f], en = f_off[f + 1];
@@ -825,7 +857,6 @@ struct UnwrapMesh {
                 if (!v_seen[u]) { v_seen[u] = 1; ca.verts.push_back(u); }
                 vf_map[u].push_back(f);
 
-                // Find edge (u, v) in f_edges[f]
                 int32_t ei = -1;
                 for (int32_t ce : f_edges[f]) {
                     if ((edges[ce].v0 == u && edges[ce].v1 == v) || (edges[ce].v0 == v && edges[ce].v1 == u)) {
@@ -845,7 +876,6 @@ struct UnwrapMesh {
             }
         }
 
-        // Exact split-vertex count at seam corners
         int32_t topo_v = 0;
         std::vector<int32_t> fq;
         for (const auto& kv : vf_map) {
@@ -868,7 +898,6 @@ struct UnwrapMesh {
             }
         }
 
-        // Trace boundary loops
         std::unordered_map<int32_t, std::vector<size_t>> out_map;
         out_map.reserve(bhes.size());
         for (size_t i = 0; i < bhes.size(); ++i) out_map[bhes[i].u].push_back(i);
@@ -902,7 +931,7 @@ struct UnwrapMesh {
         return ca;
     }
 
-    // Fast Dijkstra shortest path on a subset of allowed internal edges with optional directional bias!
+    // Fast Dijkstra shortest path on allowed internal edges with directional & symmetry-midline locking!
     std::vector<int32_t> directed_path(
         const std::vector<int32_t>& allowed_edges,
         const std::vector<int32_t>& start_verts,
@@ -910,9 +939,10 @@ struct UnwrapMesh {
         bool use_pref_dir = false,
         Vec3 pref_dir = {0, 0, -1},
         Vec3 ref_center = {0, 0, 0},
-        bool lock_sym_x = false,
+        bool lock_sym = false,
         const std::vector<uint8_t>* avoid_verts = nullptr,
-        int32_t* out_hit_vert = nullptr
+        int32_t* out_hit_vert = nullptr,
+        double sym_strength = 22.0
     ) const {
         if (allowed_edges.empty() || start_verts.empty() || target_verts.empty()) return {};
         std::vector<uint8_t> is_target(V, 0);
@@ -927,6 +957,7 @@ struct UnwrapMesh {
 
         Vec3 phat = use_pref_dir ? pref_dir.normalized() : Vec3{0, 0, 0};
         double norm_d = std::max(diag * 0.25, 1e-4);
+        double inv_ss = 1.0 / std::max(sym_span(), 1e-4);
 
         auto edge_w = [&](int32_t e) -> double {
             const auto& ed = edges[e];
@@ -934,10 +965,11 @@ struct UnwrapMesh {
             Vec3 mid = (verts[ed.v0] + verts[ed.v1]) * 0.5;
             if (use_pref_dir) {
                 double pr = (mid - ref_center).dot(phat) / norm_d;
-                w *= (pr < 0.0) ? (3.2 + 5.0 * std::fabs(pr)) : std::max(0.32, 1.0 - 0.52 * std::min(1.2, pr));
+                w *= (pr < 0.0) ? (4.5 + 8.0 * std::fabs(pr)) : std::max(0.28, 1.0 - 0.56 * std::min(1.2, pr));
             }
-            if (lock_sym_x && is_x_sym) {
-                w *= 1.0 + 14.0 * (std::fabs(mid.x - plane_x) / bspan.x);
+            if (lock_sym && is_sym) {
+                double sdev = std::fabs(sym_coord(mid) - sym_plane) * inv_ss;
+                w *= 1.0 + sym_strength * sdev;
             }
             if (use_ao) {
                 w *= std::max(0.45, 1.0 - 0.55 * ed.ao);
@@ -951,7 +983,7 @@ struct UnwrapMesh {
         using QItem = std::pair<double, int32_t>;
         std::priority_queue<QItem, std::vector<QItem>, std::greater<QItem>> pq;
         std::unordered_map<int32_t, double> dist;
-        std::unordered_map<int32_t, std::pair<int32_t, int32_t>> prev; // v -> (prev_v, edge)
+        std::unordered_map<int32_t, std::pair<int32_t, int32_t>> prev;
         dist.reserve(allowed_edges.size());
         prev.reserve(allowed_edges.size());
 
@@ -996,7 +1028,6 @@ struct UnwrapMesh {
         return path;
     }
 
-    // Geodesic distances over whole mesh from seed vertices
     std::vector<double> geodesic_from_verts(const std::vector<int32_t>& seeds, std::vector<int32_t>* out_owner = nullptr) const {
         std::vector<double> dist(V, std::numeric_limits<double>::infinity());
         if (out_owner) out_owner->assign(V, -1);
@@ -1027,7 +1058,6 @@ struct UnwrapMesh {
         return dist;
     }
 
-    // Smooth face region border (removes 1-face sawtooth teeth on both quads & tris!)
     void smooth_region(std::vector<uint8_t>& in_reg, const std::vector<uint8_t>& blocked, int passes) const {
         std::vector<int32_t> to_add, to_rem;
         for (int p = 0; p < passes; ++p) {
@@ -1048,7 +1078,6 @@ struct UnwrapMesh {
         }
     }
 
-    // Keep single largest connected component containing `seed_face` and fill tiny enclosed holes
     std::vector<int32_t> clean_connected_region(
         std::vector<uint8_t>& in_reg, int32_t seed_face, const std::vector<uint8_t>& blocked
     ) const {
@@ -1069,7 +1098,41 @@ struct UnwrapMesh {
         return q;
     }
 
-    // Tree-cotree genus opener for handles (chi < 2 - B)
+    // Fast spatial-hash mirror lookup for symmetric Left/Right appendages & eyes!
+    std::vector<int32_t> mirror_faces_across_sym(
+        const std::vector<int32_t>& src_faces,
+        const std::unordered_map<uint64_t, std::vector<int32_t>>& fgrid,
+        double inv_cell,
+        double tol2
+    ) const {
+        std::vector<uint8_t> seen(F, 0);
+        std::vector<int32_t> out;
+        out.reserve(src_faces.size());
+        for (int32_t f : src_faces) {
+            Vec3 m = mirror_pt(face_center[f]);
+            int gx = static_cast<int>(std::floor(m.x * inv_cell));
+            int gy = static_cast<int>(std::floor(m.y * inv_cell));
+            int gz = static_cast<int>(std::floor(m.z * inv_cell));
+            int32_t best_f = -1;
+            double best_d2 = tol2;
+            for (int dx = -1; dx <= 1; ++dx)
+                for (int dy = -1; dy <= 1; ++dy)
+                    for (int dz = -1; dz <= 1; ++dz) {
+                        auto it = fgrid.find(pack_grid_cell(gx + dx, gy + dy, gz + dz));
+                        if (it == fgrid.end()) continue;
+                        for (int32_t cand : it->second) {
+                            double d2 = (face_center[cand] - m).len2();
+                            if (d2 < best_d2) { best_d2 = d2; best_f = cand; }
+                        }
+                    }
+            if (best_f >= 0 && !seen[best_f] && face_zone[best_f] != 1) {
+                seen[best_f] = 1;
+                out.push_back(best_f);
+            }
+        }
+        return out;
+    }
+
     void open_genus_tree_cotree(
         const std::vector<int32_t>& comp,
         const std::vector<int32_t>& internal_edges,
@@ -1083,10 +1146,10 @@ struct UnwrapMesh {
         for (int32_t e : internal_edges) is_int[e] = 1;
 
         int32_t seed_f = comp[0];
-        double best_y = 1e30;
+        double best_l = 1e30;
         for (int32_t f : comp) {
-            double yv = back_y_sign * face_center[f].y;
-            if (yv < best_y) { best_y = yv; seed_f = f; }
+            double lv = back_long_sign * long_coord(face_center[f]);
+            if (lv < best_l) { best_l = lv; seed_f = f; }
         }
 
         std::vector<uint8_t> in_tree(F, 0);
@@ -1121,7 +1184,6 @@ struct UnwrapMesh {
                 v_ce[edges[e].v1].push_back(e);
             }
         }
-        // Prune dead-end hair edges iteratively
         std::unordered_map<int32_t, int> deg;
         std::queue<int32_t> tq;
         for (const auto& kv : v_ce) {
@@ -1146,7 +1208,6 @@ struct UnwrapMesh {
         }
     }
 
-    // Flat chart test for hard-surface direct planar projection
     bool is_chart_flat(const std::vector<int32_t>& comp, const std::vector<uint8_t>& cuts, Vec3& out_n) const {
         if (comp.empty()) return false;
         std::vector<uint8_t> in_c(F, 0);
@@ -1181,14 +1242,13 @@ struct UnwrapMesh {
         return true;
     }
 
-    // Clamshell Dorsal/Ventral split for flat appendages (Dragon Wings, Hands, Paws, Feet)
     bool apply_clamshell_split(
         const std::vector<int32_t>& comp,
         const std::vector<int32_t>& internal_edges,
         const Vec3& split_n,
         std::vector<uint8_t>& cuts
     ) const {
-        if (comp.size() < 16 || internal_edges.empty()) return false;
+        if (comp.size() < 24 || internal_edges.empty()) return false;
         std::vector<uint8_t> in_c(F, 0);
         for (int32_t f : comp) in_c[f] = 1;
 
@@ -1210,7 +1270,6 @@ struct UnwrapMesh {
         std::vector<uint8_t> side_pos(F, 0);
         for (int32_t f : comp) side_pos[f] = (sc[f] >= 0.0) ? 1 : 0;
 
-        // Keep largest connected component on each side & smooth 1 pass
         auto largest_cc = [&](uint8_t target_val) {
             std::vector<uint8_t> vis(F, 0);
             std::vector<int32_t> best;
@@ -1255,7 +1314,6 @@ struct UnwrapMesh {
             }
             if (!moved) break;
         }
-        // Smooth 1 pass inside comp
         std::vector<uint8_t> blocked(F, 1);
         for (int32_t f : comp) blocked[f] = 0;
         smooth_region(side_pos, blocked, 1);
@@ -1266,7 +1324,7 @@ struct UnwrapMesh {
             if (side_pos[f]) pos_a += face_area[f];
         }
         double frac = pos_a / std::max(comp_a, 1e-10);
-        if (frac < 0.14 || frac > 0.86) return false;
+        if (frac < 0.16 || frac > 0.84) return false;
 
         int added = 0;
         for (int32_t e : internal_edges) {
@@ -1279,8 +1337,7 @@ struct UnwrapMesh {
         return added > 0;
     }
 
-    // Absorb tiny accidental micro-scraps (< 12 faces & < 0.35% area) back into dominant neighbor chart
-    void heal_micro_scraps(std::vector<uint8_t>& cuts) const {
+    void heal_micro_scraps(std::vector<uint8_t>& cuts, const std::vector<uint8_t>& protected_charts) const {
         for (int round = 0; round < 4; ++round) {
             auto charts = charts_from_cuts(cuts);
             if (charts.size() <= 2) break;
@@ -1291,6 +1348,9 @@ struct UnwrapMesh {
             bool healed = false;
             for (int32_t ci = 0; ci < static_cast<int32_t>(charts.size()); ++ci) {
                 const auto& ch = charts[ci];
+                bool is_prot = false;
+                for (int32_t f : ch) if (protected_charts[f]) { is_prot = true; break; }
+                if (is_prot) continue;
                 double ca = 0.0;
                 for (int32_t f : ch) ca += face_area[f];
                 bool is_micro = (ch.size() < 12 && ca < total_area * 0.004);
@@ -1316,6 +1376,175 @@ struct UnwrapMesh {
     }
 
     // ========================================================================
+    // SYMMETRIC EYEBALL / EYE-SOCKET DETACHMENT (Dogs, Cats, Humans, Dragons)
+    // ========================================================================
+    void detach_symmetric_eyes(
+        std::vector<uint8_t>& cuts,
+        std::vector<uint8_t>& protected_eyes,
+        const std::vector<uint8_t>& claimed_faces,
+        const std::unordered_map<uint64_t, std::vector<int32_t>>& fgrid,
+        double inv_cell,
+        double tol2,
+        int32_t& out_appendages
+    ) const {
+        if (!is_sym || F < 400) return;
+
+        // Build eyelid-crease barrier mask: deep concave eyelid rim around spherical cornea!
+        const double dih_strong = 22.0 * kPi / 180.0;
+        const double dih_med    = 11.0 * kPi / 180.0;
+        std::vector<uint8_t> barrier(E, 0);
+        for (int32_t e = 0; e < E; ++e) {
+            if (!edges[e].is_manifold) continue;
+            if (cuts[e]) { barrier[e] = 1; continue; }
+            if ((edges[e].is_concave && (edges[e].dihedral >= dih_strong || edges[e].ao >= 0.34)) ||
+                (edges[e].ao >= 0.44 && edges[e].dihedral >= dih_med) ||
+                edges[e].ao >= 0.58) {
+                barrier[e] = 1;
+            }
+        }
+
+        // Find compact, convex, upper-head components enclosed by eyelid crease barriers
+        struct EyeCand {
+            std::vector<int32_t> faces;
+            Vec3 cen;
+            double area = 0.0;
+            double area_frac = 0.0;
+            double score = 0.0;
+        };
+        std::vector<EyeCand> cands;
+        std::vector<uint8_t> vis(F, 0);
+        std::vector<int32_t> q;
+
+        for (int32_t f0 = 0; f0 < F; ++f0) {
+            if (vis[f0] || claimed_faces[f0] || face_zone[f0] == 1) continue;
+            // Eyes live in the upper 60% of the creature!
+            if (face_center[f0].z < bmin.z + bspan.z * 0.40) continue;
+            q.clear();
+            q.push_back(f0);
+            vis[f0] = 1;
+            bool aborted = false;
+            int32_t max_eye_f = std::max(40, std::min(1800, F / 16));
+            for (size_t qi = 0; qi < q.size(); ++qi) {
+                int32_t cf = q[qi];
+                for (const auto& [nb, e] : f_adj[cf]) {
+                    if (barrier[e] || vis[nb]) continue;
+                    if (claimed_faces[nb] || face_zone[nb] == 1) { aborted = true; break; }
+                    vis[nb] = 1;
+                    q.push_back(nb);
+                    if (static_cast<int32_t>(q.size()) > max_eye_f) { aborted = true; break; }
+                }
+                if (aborted) break;
+            }
+            if (aborted || q.size() < 6) continue;
+
+            double ca = 0.0;
+            Vec3 cen{0, 0, 0}, an{0, 0, 0};
+            for (int32_t f : q) {
+                double fa = std::max(face_area[f], 1e-10);
+                ca += fa;
+                cen += face_center[f] * fa;
+                an += face_normal[f] * fa;
+            }
+            double af = ca / std::max(total_area, 1e-10);
+            if (af < 0.00025 || af > 0.018) continue;
+            cen = cen * (1.0 / std::max(ca, 1e-10));
+
+            // Must be strictly off the symmetry midline (Left or Right eye!)
+            double sym_off = std::fabs(sym_coord(cen) - sym_plane);
+            if (sym_off < sym_span() * 0.030) continue;
+
+            // Outward convex dome (cornea), NOT an inward dark hole
+            double avg_cos = an.len() / std::max(ca, 1e-10);
+            if (avg_cos < 0.42) continue;
+
+            // Border perimeter, circularity, and crease AO check
+            std::vector<uint8_t> in_q(F, 0);
+            for (int32_t f : q) in_q[f] = 1;
+            double perim = 0.0, b_ao = 0.0, b_dih = 0.0;
+            int b_cnt = 0;
+            for (int32_t f : q) {
+                for (const auto& [nb, e] : f_adj[f]) {
+                    if (!in_q[nb]) {
+                        perim += edges[e].length;
+                        b_ao += edges[e].ao;
+                        b_dih += edges[e].dihedral;
+                        ++b_cnt;
+                    }
+                }
+            }
+            if (b_cnt < 5 || perim <= 1e-6) continue;
+            double circ = (4.0 * kPi * ca) / std::max(perim * perim, 1e-10);
+            if (circ < 0.42) continue; // rejects long thin wrinkles!
+            double mean_bao = b_ao / b_cnt;
+            double mean_bdih = b_dih / b_cnt;
+            if (mean_bao < 0.30 && mean_bdih < 18.0 * kPi / 180.0) continue;
+
+            EyeCand ec;
+            ec.faces = q;
+            ec.cen = cen;
+            ec.area = ca;
+            ec.area_frac = af;
+            ec.score = std::min(1.5, circ) * (0.6 + mean_bao * 1.4 + std::min(1.0, mean_bdih / 0.7) * 0.7) * avg_cos;
+            cands.push_back(std::move(ec));
+        }
+
+        if (cands.size() < 2) return;
+
+        // Match ONLY true symmetric Left/Right pairs (highest-scoring pair = the 2 eyes!)
+        int best_i = -1, best_j = -1;
+        double best_pair_sc = -1e18;
+        for (size_t i = 0; i < cands.size(); ++i) {
+            double si = sym_coord(cands[i].cen) - sym_plane;
+            Vec3 mi = mirror_pt(cands[i].cen);
+            for (size_t j = i + 1; j < cands.size(); ++j) {
+                double sj = sym_coord(cands[j].cen) - sym_plane;
+                if (si * sj >= 0.0) continue; // must be opposite sides of symmetry plane!
+                double md = (cands[j].cen - mi).len();
+                if (md > diag * 0.055) continue;
+                double ar = std::max(cands[i].area, cands[j].area) / std::max(std::min(cands[i].area, cands[j].area), 1e-10);
+                if (ar > 2.4) continue;
+                double psc = (cands[i].score + cands[j].score) * (1.0 - 0.5 * (md / (diag * 0.055)));
+                if (psc > best_pair_sc) {
+                    best_pair_sc = psc;
+                    best_i = static_cast<int>(i);
+                    best_j = static_cast<int>(j);
+                }
+            }
+        }
+
+        auto apply_eye_cut = [&](const std::vector<int32_t>& efaces) {
+            std::vector<uint8_t> reg(F, 0);
+            for (int32_t f : efaces) reg[f] = 1;
+            std::vector<uint8_t> no_b(F, 0);
+            smooth_region(reg, no_b, 1);
+            auto clean = clean_connected_region(reg, efaces[0], no_b);
+            if (clean.size() < 6) return;
+            for (int32_t f : clean) {
+                protected_eyes[f] = 1;
+                for (const auto& [nb, e] : f_adj[f]) {
+                    if (!reg[nb]) cuts[e] = 1;
+                }
+            }
+            ++out_appendages;
+        };
+
+        if (best_i >= 0 && best_j >= 0) {
+            apply_eye_cut(cands[best_i].faces);
+            apply_eye_cut(cands[best_j].faces);
+        } else {
+            // Fallback: if only 1 eye passed barrier cleanly (e.g. slight asymmetry), mirror it!
+            std::sort(cands.begin(), cands.end(), [](const EyeCand& a, const EyeCand& b) { return a.score > b.score; });
+            if (!cands.empty() && cands[0].score >= 0.85) {
+                auto mf = mirror_faces_across_sym(cands[0].faces, fgrid, inv_cell, tol2);
+                if (mf.size() >= cands[0].faces.size() / 2) {
+                    apply_eye_cut(cands[0].faces);
+                    apply_eye_cut(mf);
+                }
+            }
+        }
+    }
+
+    // ========================================================================
     // UNIVERSAL ORGANIC CREATURE & APPENDAGE DECOMPOSITION (BIPED / QUADRUPED / DRAGON)
     // ========================================================================
     void compute_organic_seams(
@@ -1334,7 +1563,24 @@ struct UnwrapMesh {
         const bool crown_t      = (cfg.flags & BUV_UFLAG_CROWN_T) != 0;
         const bool detach_parts = (cfg.flags & BUV_UFLAG_DETACH_PARTS) != 0;
 
-        // 1. Find Core Torso Vertex (thickest SDF region closest to mesh centroid — never inside a wing or tail!)
+        // Build face spatial hash once for fast exact Left/Right symmetry mirroring!
+        double m_tol = std::max(1e-4, diag * 0.038);
+        double inv_cell = 1.0 / m_tol;
+        double tol2 = m_tol * m_tol;
+        std::unordered_map<uint64_t, std::vector<int32_t>> fgrid;
+        if (is_sym) {
+            fgrid.reserve(F);
+            for (int32_t f = 0; f < F; ++f) {
+                const Vec3& c = face_center[f];
+                fgrid[pack_grid_cell(
+                    static_cast<int>(std::floor(c.x * inv_cell)),
+                    static_cast<int>(std::floor(c.y * inv_cell)),
+                    static_cast<int>(std::floor(c.z * inv_cell))
+                )].push_back(f);
+            }
+        }
+
+        // 1. Find Core Torso Vertex (thickest SDF region closest to mesh centroid)
         std::vector<double> v_sdf(V, 1.0);
         for (int32_t v = 0; v < V; ++v) {
             if (v_faces[v].empty()) continue;
@@ -1355,13 +1601,12 @@ struct UnwrapMesh {
             if (sc > best_core_sc) { best_core_sc = sc; v_core = v; }
         }
 
-        // 2. Geodesic distance from torso core -> Discover ALL Extremities (Head, Legs, Arms, Tail, Wings, Horns!)
+        // 2. Geodesic distance from torso core -> Discover ALL Extremities (Head, Legs, Arms, Tail, Wings, Ears!)
         auto g_core = geodesic_from_verts({v_core});
         double max_g = 0.0;
         for (double d : g_core) if (std::isfinite(d) && d > max_g) max_g = d;
         if (max_g <= 1e-6) return;
 
-        // Find local geodesic maxima over 3-ring neighborhoods
         std::vector<std::pair<double, int32_t>> local_max;
         const double min_tip_g = max_g * 0.34;
         std::vector<int32_t> ring_vis;
@@ -1394,7 +1639,6 @@ struct UnwrapMesh {
         }
         std::sort(local_max.begin(), local_max.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
 
-        // Opposite-X-safe NMS so close Left/Right paws never merge while 5 toes on one paw collapse to 1 tip!
         const double min_core_euc = diag * 0.22;
         const double same_sep2 = (diag * 0.14) * (diag * 0.14);
         const double opp_sep2  = (diag * 0.05) * (diag * 0.05);
@@ -1402,28 +1646,26 @@ struct UnwrapMesh {
         for (const auto& [dv, tv] : local_max) {
             if (tips.size() >= 14) break;
             if ((verts[tv] - verts[v_core]).len() < min_core_euc) continue;
-            double dxt = verts[tv].x - plane_x;
+            double dxt = sym_coord(verts[tv]) - sym_plane;
             bool clash = false;
             for (int32_t ex : tips) {
-                double dxe = verts[ex].x - plane_x;
-                bool opp = is_x_sym && (dxt * dxe < 0.0) && (std::fabs(dxt) > diag * 0.025) && (std::fabs(dxe) > diag * 0.025);
+                double dxe = sym_coord(verts[ex]) - sym_plane;
+                bool opp = is_sym && (dxt * dxe < 0.0) && (std::fabs(dxt) > diag * 0.025) && (std::fabs(dxe) > diag * 0.025);
                 if ((verts[tv] - verts[ex]).len2() < (opp ? opp_sep2 : same_sep2)) { clash = true; break; }
             }
             if (!clash) tips.push_back(tv);
         }
 
-        // Classify Body Plan: Biped (2) vs Quadruped/Dragon/Winged (3) vs Simple Organic (1)
+        // Classify Body Plan: Biped (2) vs Quadruped/Dragon (3) vs Simple Organic (1)
         const bool is_branched = (tips.size() >= 4 && F >= 200);
         if (is_branched) {
             int low_tips = 0, high_mid_tips = 0;
             for (int32_t tv : tips) {
                 double zn = (verts[tv].z - bmin.z) / bspan.z;
-                double xn = std::fabs(verts[tv].x - plane_x) / bspan.x;
+                double sn = std::fabs(sym_coord(verts[tv]) - sym_plane) / sym_span();
                 if (zn <= 0.24) ++low_tips;
-                if (zn >= 0.80 && xn <= 0.20) ++high_mid_tips;
+                if (zn >= 0.80 && sn <= 0.20) ++high_mid_tips;
             }
-            // Bipeds stand tall relative to front-to-back depth (min horizontal span) with <= 2 feet at bottom and head at top;
-            // Quadrupeds have 3-4 low paws or long horizontal body; Dragons have 7+ tips (wings + tail + 4 legs + head)!
             double min_horiz = std::min(bspan.x, bspan.y);
             double max_horiz = std::max(bspan.x, bspan.y);
             if (low_tips <= 2 && high_mid_tips >= 1 && tips.size() <= 6 &&
@@ -1434,25 +1676,16 @@ struct UnwrapMesh {
             }
         }
 
-        // 3. Universal Topology-Agnostic Iso-Geodesic Appendage Collar Decomposition!
-        //    Works identically on Quads AND Triangles (Dogs, Cats, Dragons, Bipeds)!
+        // 3. Universal Topology-Agnostic Iso-Geodesic Appendage Collar Decomposition (with exact X-Symmetry Mirroring!)
         std::vector<uint8_t> claimed_faces(F, 0);
-        struct DetachedPart {
-            int32_t tip_v = -1;
-            std::vector<int32_t> faces;
-            double area_frac = 0.0;
-        };
-        std::vector<DetachedPart> parts;
+        std::vector<uint8_t> protected_small(F, 0);
 
         if (is_branched && !buv_internal::is_cancelled(cancel_tok)) {
-            // Multi-source Voronoi partition of ALL vertices across `tips` + `v_core`!
             std::vector<int32_t> vor_seeds = tips;
-            const int32_t core_seed_id = static_cast<int32_t>(tips.size());
             vor_seeds.push_back(v_core);
             std::vector<int32_t> v_owner;
             auto d_tip = geodesic_from_verts(vor_seeds, &v_owner);
 
-            // For each tip, find the exact anatomical root collar where the appendage joins the torso!
             std::vector<uint8_t> reg_buf(F, 0);
             std::vector<uint8_t> best_reg(F, 0);
             std::vector<uint8_t> best_distal(F, 0);
@@ -1464,7 +1697,6 @@ struct UnwrapMesh {
                 int32_t tip_f = v_faces[tv][0];
                 if (claimed_faces[tip_f]) continue;
 
-                // Measure reach of tip `ti`'s Voronoi territory
                 double reach = 0.0;
                 int32_t vor_faces = 0;
                 std::vector<double> f_dt(F, std::numeric_limits<double>::infinity());
@@ -1487,19 +1719,11 @@ struct UnwrapMesh {
                 }
                 if (vor_faces < 10 || reach <= 1e-5) continue;
 
-                // Sweep 24 iso-geodesic levels along the appendage from tip -> root!
                 const int kLevels = (F > 30000) ? 14 : 24;
                 struct LevelMetric {
-                    double frac = 0.0;
-                    double area = 0.0;
-                    double area_frac = 0.0;
-                    double perim = 0.0;
-                    double constr = 0.0;
-                    double mean_ao = 0.0;
-                    double conc_frac = 0.0;
-                    double score = -1e18;
+                    double frac = 0.0, area = 0.0, area_frac = 0.0, perim = 0.0;
+                    double constr = 0.0, mean_ao = 0.0, conc_frac = 0.0, score = -1e18, lvl_d = 0.0;
                     int32_t fcnt = 0;
-                    double lvl_d = 0.0;
                 };
                 std::vector<LevelMetric> lms;
                 lms.reserve(kLevels);
@@ -1511,7 +1735,6 @@ struct UnwrapMesh {
                     double frac = static_cast<double>(li) / static_cast<double>(kLevels);
                     double thr = reach * frac;
                     std::fill(reg_buf.begin(), reg_buf.end(), 0);
-                    // Flood from tip_f within f_dt <= thr
                     std::vector<int32_t> q;
                     if (f_dt[tip_f] > thr) continue;
                     q.push_back(tip_f);
@@ -1528,9 +1751,8 @@ struct UnwrapMesh {
                         }
                     }
                     double af = reg_a / std::max(total_area, 1e-10);
-                    if (q.size() < 8 || af < 0.005 || af > max_af) continue;
+                    if (q.size() < 8 || af < 0.004 || af > max_af) continue;
 
-                    // Compute collar perimeter, AO, concavity
                     double perim = 0.0, ao_s = 0.0;
                     int be_cnt = 0, conc_cnt = 0;
                     for (int32_t cf : q) {
@@ -1549,16 +1771,12 @@ struct UnwrapMesh {
 
                     min_perim_seen = std::min(min_perim_seen, perim);
                     LevelMetric lm;
-                    lm.frac = frac;
-                    lm.area = reg_a;
-                    lm.area_frac = af;
-                    lm.perim = perim;
+                    lm.frac = frac; lm.area = reg_a; lm.area_frac = af; lm.perim = perim;
                     lm.constr = constr;
                     lm.mean_ao = ao_s / static_cast<double>(be_cnt);
                     lm.conc_frac = static_cast<double>(conc_cnt) / static_cast<double>(be_cnt);
                     lm.fcnt = static_cast<int32_t>(q.size());
                     lm.lvl_d = thr;
-                    // Score favors full appendage length up to the joint flare + tight collar + crease/AO!
                     lm.score = std::min(4.0, constr)
                              * (0.55 + 0.70 * frac)
                              * (0.75 + 0.85 * lm.mean_ao + 0.45 * lm.conc_frac);
@@ -1567,7 +1785,6 @@ struct UnwrapMesh {
 
                 if (lms.empty()) continue;
 
-                // Detect anatomical root collar: prefer the highest-scoring level BEFORE perimeter flares > 1.75x min_perim
                 int best_li = -1;
                 double best_sc = -1e18;
                 for (int i = 0; i < static_cast<int>(lms.size()); ++i) {
@@ -1576,7 +1793,6 @@ struct UnwrapMesh {
                 }
                 if (best_li < 0) best_li = static_cast<int>(lms.size()) - 1;
 
-                // Materialize root region, smooth border cleanly, and mark seam loop!
                 std::fill(best_reg.begin(), best_reg.end(), 0);
                 double thr_best = lms[best_li].lvl_d;
                 std::vector<int32_t> q;
@@ -1595,11 +1811,15 @@ struct UnwrapMesh {
                 if (clean_faces.size() < 8) continue;
 
                 double clean_a = 0.0;
-                for (int32_t f : clean_faces) clean_a += face_area[f];
+                Vec3 clean_cen{0, 0, 0};
+                for (int32_t f : clean_faces) {
+                    clean_a += face_area[f];
+                    clean_cen += face_center[f] * face_area[f];
+                }
+                if (clean_a > 1e-10) clean_cen = clean_cen * (1.0 / clean_a);
                 double clean_af = clean_a / std::max(total_area, 1e-10);
-                if (clean_af < 0.005 || clean_af > max_af + 0.03) continue;
+                if (clean_af < 0.004 || clean_af > max_af + 0.03) continue;
 
-                // Mark clean root collar seam!
                 int root_edges = 0;
                 for (int32_t f : clean_faces) {
                     claimed_faces[f] = 1;
@@ -1609,10 +1829,40 @@ struct UnwrapMesh {
                 }
                 if (root_edges < 4) continue;
                 ++out_appendages;
-                parts.push_back({tv, clean_faces, clean_af});
 
-                // Optional Distal Cut (Wrist / Ankle / Paw) & Mid-Limb Cut (Elbow / Knee) on long appendages!
-                if ((split_distal || mid_limb) && lms[best_li].constr >= 2.2 && clean_af >= 0.025) {
+                // Mirror off-center appendage immediately across symmetry plane so Left & Right legs/ears/wings match 100%!
+                if (is_sym && std::fabs(sym_coord(clean_cen) - sym_plane) > sym_span() * 0.08) {
+                    auto m_raw = mirror_faces_across_sym(clean_faces, fgrid, inv_cell, tol2);
+                    int32_t overlap_c = 0;
+                    for (int32_t f : m_raw) if (claimed_faces[f]) ++overlap_c;
+                    if (m_raw.size() >= clean_faces.size() * 55 / 100 && overlap_c < static_cast<int32_t>(m_raw.size()) / 3) {
+                        std::vector<uint8_t> m_reg(F, 0);
+                        int32_t m_seed = -1;
+                        for (int32_t f : m_raw) {
+                            if (!claimed_faces[f]) { m_reg[f] = 1; if (m_seed < 0) m_seed = f; }
+                        }
+                        if (m_seed >= 0) {
+                            smooth_region(m_reg, claimed_faces, 3);
+                            auto m_clean = clean_connected_region(m_reg, m_seed, claimed_faces);
+                            if (m_clean.size() >= 8) {
+                                for (int32_t f : m_clean) {
+                                    claimed_faces[f] = 1;
+                                    for (const auto& [nb, e] : f_adj[f]) {
+                                        if (!m_reg[nb]) cuts[e] = 1;
+                                    }
+                                }
+                                ++out_appendages;
+                            }
+                        }
+                    }
+                }
+
+                // Distal wrist/ankle cuts ONLY on Bipeds (out_creature_type == 2)!
+                // On Quadrupeds/Dragons (out_creature_type == 3), skipping distal cuts eliminates extra
+                // mid-tail rings and extra jagged hind-leg/paw seams!
+                const bool do_sub_distal = split_distal && (out_creature_type == 2);
+                const bool do_sub_mid    = mid_limb && (out_creature_type == 2);
+                if ((do_sub_distal || do_sub_mid) && lms[best_li].constr >= 2.2 && clean_af >= 0.025) {
                     auto add_sub_cut = [&](double sub_lo, double sub_hi) {
                         int sub_li = -1;
                         double min_p = 1e30;
@@ -1649,14 +1899,13 @@ struct UnwrapMesh {
                             ++out_appendages;
                         }
                     };
-                    if (split_distal) add_sub_cut(0.18, 0.36);
-                    if (mid_limb)     add_sub_cut(0.45, 0.62);
+                    if (do_sub_distal) add_sub_cut(0.18, 0.36);
+                    if (do_sub_mid)    add_sub_cut(0.45, 0.62);
                 }
             }
-            (void)core_seed_id;
         }
 
-        // 4. Internal Cavities (Mouth Bag / Deep Eye Sockets) when CUT_INTERNAL is ON & BVH ran
+        // 4. Internal Cavities (Mouth Bag / Deep Recessed Pockets) when CUT_INTERNAL is ON & BVH ran
         if (cut_internal && bvh_ready && !buv_internal::is_cancelled(cancel_tok)) {
             const double enc_thr = 0.66;
             std::vector<uint8_t> cand_f(F, 0);
@@ -1688,13 +1937,19 @@ struct UnwrapMesh {
                 double constr = (4.0 * kPi * ca) / std::max(perim * perim, 1e-10);
                 if (af >= 0.002 && af <= 0.16 && (enc_s / cf.size()) >= 0.68 && constr >= 1.25) {
                     for (int32_t f : cf) {
+                        claimed_faces[f] = 1;
                         for (const auto& [nb, e] : f_adj[f]) if (!creg[nb]) cuts[e] = 1;
                     }
                 }
             }
         }
 
-        // 5. Open EVERY resulting chart cleanly (ZERO crushed bullseyes, ZERO closed loops!)
+        // 4b. Symmetric Eye Detachment (separate eyeballs cleanly along eyelid crease!)
+        if ((use_ao || cut_internal) && !buv_internal::is_cancelled(cancel_tok)) {
+            detach_symmetric_eyes(cuts, protected_small, claimed_faces, fgrid, inv_cell, tol2, out_appendages);
+        }
+
+        // 5. Open EVERY resulting chart cleanly (Center Belly Midline on Torso, 1 hidden seam per Limb/Tail!)
         auto charts = charts_from_cuts(cuts);
         for (const auto& comp : charts) {
             if (buv_internal::is_cancelled(cancel_tok)) break;
@@ -1705,7 +1960,6 @@ struct UnwrapMesh {
             ChartAnalysis ca = analyze_chart(comp, cuts);
             if (ca.internal_edges.empty()) continue;
 
-            // Open higher-genus handles first
             if (ca.chi < 2 - ca.B) {
                 std::vector<uint8_t> bv(V, 0);
                 for (const auto& lp : ca.loops) for (int32_t v : lp) bv[v] = 1;
@@ -1713,7 +1967,6 @@ struct UnwrapMesh {
                 ca = analyze_chart(comp, cuts);
             }
 
-            // Compute chart area, normal spread, and PCA
             double comp_a = 0.0;
             Vec3 avg_n{0, 0, 0};
             for (int32_t f : comp) {
@@ -1721,10 +1974,9 @@ struct UnwrapMesh {
                 avg_n += face_normal[f] * std::max(face_area[f], 1e-10);
             }
             double avg_cos = avg_n.len() / std::max(comp_a, 1e-10);
-            // Already a clean single-sided open mask (e.g. half wing, cheek patch) -> leave uncut!
-            if (ca.B == 1 && ca.chi >= 1 && avg_cos >= 0.48) continue;
+            // Clean single-sided domes (detached eyes, ears, cheek masks) stay 100% uncut!
+            if (ca.B == 1 && ca.chi >= 1 && avg_cos >= 0.45) continue;
 
-            // Sort boundary loops by 3D perimeter descending
             struct LoopInfo { double perim; Vec3 cen; std::vector<int32_t> verts; };
             std::vector<LoopInfo> linfos;
             for (const auto& lp : ca.loops) {
@@ -1739,26 +1991,23 @@ struct UnwrapMesh {
             }
             std::sort(linfos.begin(), linfos.end(), [](const auto& a, const auto& b) { return a.perim > b.perim; });
 
-            // CASE A: Multi-holed chart (B >= 2) — Open Sleeve (Limb/Neck/Tail) OR Torso with 3..8 holes!
+            // CASE A: Multi-holed chart (B >= 2)
             if (linfos.size() >= 2) {
                 if (linfos.size() == 2) {
-                    // Open tube (arm, leg, neck, tail segment): 1 straight hidden seam!
                     Vec3 c0 = linfos[0].cen, c1 = linfos[1].cen;
                     Vec3 ax = (c1 - c0).normalized();
                     Vec3 cmid = (c0 + c1) * 0.5;
                     Vec3 raw_hide;
                     if (std::fabs(ax.z) < 0.60) {
-                        // Horizontal/diagonal limb, tail, or wing sleeve -> hide strictly UNDERNEATH (-Z)!
-                        raw_hide = {0.0, 0.25 * back_y_sign, -0.96};
-                    } else if (std::fabs(cmid.x - plane_x) > bspan.x * 0.06) {
-                        // Vertical leg -> hide on INNER-MEDIAL side (toward plane_x) + slightly back!
-                        double sx = (cmid.x > plane_x) ? -1.0 : 1.0;
-                        raw_hide = {sx * 0.82, back_y_sign * 0.57, 0.0};
+                        raw_hide = make_dir_sym_long_z(0.0, 0.25 * back_long_sign, -0.96);
+                    } else if (std::fabs(sym_coord(cmid) - sym_plane) > sym_span() * 0.06) {
+                        double sx = (sym_coord(cmid) > sym_plane) ? -1.0 : 1.0;
+                        raw_hide = make_dir_sym_long_z(sx * 0.82, back_long_sign * 0.57, 0.0);
                     } else {
-                        raw_hide = {0.0, back_y_sign, 0.0};
+                        raw_hide = make_dir_sym_long_z(0.0, back_long_sign, 0.0);
                     }
                     Vec3 hide_dir = raw_hide - ax * raw_hide.dot(ax);
-                    hide_dir = (hide_dir.len2() > 1e-8) ? hide_dir.normalized() : Vec3{0, back_y_sign, 0};
+                    hide_dir = (hide_dir.len2() > 1e-8) ? hide_dir.normalized() : make_dir_sym_long_z(0.0, back_long_sign, 0.0);
 
                     int32_t v0 = linfos[0].verts[0], v1 = linfos[1].verts[0];
                     double b0 = -1e30, b1 = -1e30;
@@ -1772,17 +2021,153 @@ struct UnwrapMesh {
                     }
                     auto path = directed_path(ca.internal_edges, {v0}, {v1}, true, hide_dir, cmid, false);
                     for (int32_t e : path) cuts[e] = 1;
-                } else {
-                    // Torso with B >= 3 holes (e.g., Quadruped/Dragon Torso with neck + 4 legs + tail + wings,
-                    // OR Biped Torso with neck + 2 arms + 2 legs)!
-                    // Connect ALL boundary loops into 1 single open boundary along the HIDDEN underside/back!
-                    Vec3 pref_side = (out_creature_type == 3)
-                        ? Vec3{0.0, 0.0, -1.0}                         // Quadruped / Dragon: VENTRAL BELLY (-Z)!
-                        : (back_spine ? Vec3{0.0, back_y_sign, 0.0}    // Biped single-piece: BACK SPINE!
-                                      : Vec3{0.0, 0.15 * back_y_sign, -0.35});
-                    Vec3 cmid = area_cen;
+                } else if (out_creature_type == 3 && is_sym) {
+                    // ================================================================
+                    // QUADRUPED / DRAGON TORSO: CLEAN CENTER VENTRAL BELLY MIDLINE!
+                    //   1. Single razor-straight seam dead-center along chest, belly & groin (`sym == sym_plane`, lowest Z)
+                    //   2. Short hidden inner-medial connectors from each leg/wing/ear collar straight into the center seam!
+                    //   ZERO ugly side-flank seams across the ribcage!
+                    // ================================================================
+                    std::vector<int32_t> cur_int = ca.internal_edges;
+                    auto remove_used_edges = [&](const std::vector<int32_t>& used_e) {
+                        if (used_e.empty()) return;
+                        std::vector<uint8_t> rem(E, 0);
+                        for (int32_t e : used_e) { cuts[e] = 1; rem[e] = 1; }
+                        cur_int.erase(std::remove_if(cur_int.begin(), cur_int.end(),
+                            [&](int32_t e) { return rem[e] != 0; }), cur_int.end());
+                    };
 
-                    // Prim-style minimum-cost hidden bridge tree uniting all B loops into 1 single disk!
+                    // Pick anterior-most & posterior-most ventral center vertices on the torso!
+                    // Prefer central boundary loops (mouth/throat/neck at front, tail at rear) when present.
+                    std::vector<uint8_t> v_on_any_loop(V, 0);
+                    for (const auto& li : linfos) for (int32_t v : li.verts) v_on_any_loop[v] = 1;
+
+                    int32_t front_loop_i = -1, rear_loop_i = -1;
+                    double min_l_c = 1e30, max_l_c = -1e30;
+                    for (size_t li = 0; li < linfos.size(); ++li) {
+                        if (std::fabs(sym_coord(linfos[li].cen) - sym_plane) <= sym_span() * 0.22) {
+                            double lc = long_coord(linfos[li].cen);
+                            if (lc < min_l_c) { min_l_c = lc; front_loop_i = static_cast<int32_t>(li); }
+                            if (lc > max_l_c) { max_l_c = lc; rear_loop_i = static_cast<int32_t>(li); }
+                        }
+                    }
+
+                    auto pick_ventral_center_v = [&](const std::vector<int32_t>& pool, double target_long_sign) -> int32_t {
+                        int32_t best_v = pool[0];
+                        double best_sc = 1e30;
+                        double inv_ss = 1.0 / std::max(sym_span(), 1e-4);
+                        double inv_zs = 1.0 / std::max(bspan.z, 1e-4);
+                        double inv_ls = 1.0 / std::max(long_span(), 1e-4);
+                        for (int32_t v : pool) {
+                            const Vec3& p = verts[v];
+                            double sc = std::fabs(sym_coord(p) - sym_plane) * inv_ss * 6.0
+                                      + ((p.z - bmin.z) * inv_zs) * 2.5
+                                      - (target_long_sign * (long_coord(p) - long_mid()) * inv_ls) * 2.2;
+                            if (sc < best_sc) { best_sc = sc; best_v = v; }
+                        }
+                        return best_v;
+                    };
+
+                    int32_t v_front = (front_loop_i >= 0)
+                        ? pick_ventral_center_v(linfos[front_loop_i].verts, -1.0)
+                        : pick_ventral_center_v(ca.verts, -1.0);
+                    int32_t v_rear = (rear_loop_i >= 0 && rear_loop_i != front_loop_i)
+                        ? pick_ventral_center_v(linfos[rear_loop_i].verts, +1.0)
+                        : pick_ventral_center_v(ca.verts, +1.0);
+
+                    std::vector<uint8_t> connected(linfos.size(), 0);
+                    std::vector<int32_t> spine_verts;
+
+                    if (v_front != v_rear) {
+                        auto belly_path = directed_path(
+                            cur_int, {v_front}, {v_rear},
+                            true, Vec3{0.0, 0.0, -1.0}, area_cen,
+                            true, nullptr, nullptr, 30.0
+                        );
+                        remove_used_edges(belly_path);
+                        for (int32_t e : belly_path) {
+                            spine_verts.push_back(edges[e].v0);
+                            spine_verts.push_back(edges[e].v1);
+                        }
+                        // Optional full center split (ventral + dorsal midline) when BACK_SPINE variant is selected!
+                        if (back_spine && front_loop_i >= 0 && rear_loop_i >= 0 && front_loop_i != rear_loop_i) {
+                            auto pick_dorsal_v = [&](const std::vector<int32_t>& pool) -> int32_t {
+                                int32_t bv = pool[0]; double bs = 1e30;
+                                for (int32_t v : pool) {
+                                    double sc = std::fabs(sym_coord(verts[v]) - sym_plane) / sym_span() * 6.0
+                                              - ((verts[v].z - bmin.z) / bspan.z) * 3.0;
+                                    if (sc < bs) { bs = sc; bv = v; }
+                                }
+                                return bv;
+                            };
+                            int32_t df = pick_dorsal_v(linfos[front_loop_i].verts);
+                            int32_t dr = pick_dorsal_v(linfos[rear_loop_i].verts);
+                            if (df != dr) {
+                                auto dorsal_path = directed_path(
+                                    cur_int, {df}, {dr},
+                                    true, Vec3{0.0, 0.0, 1.0}, area_cen,
+                                    true, nullptr, nullptr, 30.0
+                                );
+                                remove_used_edges(dorsal_path);
+                                for (int32_t e : dorsal_path) {
+                                    spine_verts.push_back(edges[e].v0);
+                                    spine_verts.push_back(edges[e].v1);
+                                }
+                            }
+                        }
+                    }
+
+                    // Mark any loop already touched by the ventral center seam as connected
+                    std::vector<uint8_t> in_spine(V, 0);
+                    for (int32_t v : spine_verts) in_spine[v] = 1;
+                    for (size_t li = 0; li < linfos.size(); ++li) {
+                        for (int32_t v : linfos[li].verts) {
+                            if (in_spine[v]) { connected[li] = 1; break; }
+                        }
+                    }
+                    if (spine_verts.empty()) {
+                        connected[0] = 1;
+                        spine_verts = linfos[0].verts;
+                    }
+
+                    // Connect each remaining leg / wing / ear / eye loop via its INNER-MEDIAL hidden arc straight to the center line!
+                    for (size_t li = 0; li < linfos.size(); ++li) {
+                        if (connected[li]) continue;
+                        const auto& lverts = linfos[li].verts;
+                        const Vec3& lc = linfos[li].cen;
+                        // Check if loop sits HIGH (ears / eyes / wings) or LOW (legs):
+                        bool is_low_leg = (lc.z <= area_cen.z + bspan.z * 0.05);
+                        // Pick inner-medial 30% arc of this collar (closest to symmetry plane, plus lowest Z for legs!)
+                        std::vector<int32_t> sorted_lv = lverts;
+                        std::sort(sorted_lv.begin(), sorted_lv.end(), [&](int32_t a, int32_t b) {
+                            double sa = std::fabs(sym_coord(verts[a]) - sym_plane) / sym_span() * 3.5
+                                      + (is_low_leg ? ((verts[a].z - bmin.z) / bspan.z) * 1.5 : 0.0);
+                            double sb = std::fabs(sym_coord(verts[b]) - sym_plane) / sym_span() * 3.5
+                                      + (is_low_leg ? ((verts[b].z - bmin.z) / bspan.z) * 1.5 : 0.0);
+                            return sa < sb;
+                        });
+                        size_t k_arc = std::max<size_t>(2, std::min<size_t>(sorted_lv.size(), (sorted_lv.size() * 3 + 9) / 10));
+                        sorted_lv.resize(k_arc);
+
+                        // Prefer connecting low legs underneath (-Z), and high ears/eyes directly to the back/underneath!
+                        Vec3 bridge_dir = is_low_leg
+                            ? Vec3{0.0, 0.0, -1.0}
+                            : make_dir_sym_long_z(0.0, back_long_sign * 0.5, -0.86);
+                        auto bp = directed_path(cur_int, sorted_lv, spine_verts, true, bridge_dir, lc, false);
+                        if (!bp.empty()) {
+                            remove_used_edges(bp);
+                            connected[li] = 1;
+                            for (int32_t e : bp) {
+                                spine_verts.push_back(edges[e].v0);
+                                spine_verts.push_back(edges[e].v1);
+                            }
+                        }
+                    }
+                } else {
+                    // Biped / Asymmetric Multi-Holed Torso: hidden Prim bridge tree uniting all loops
+                    Vec3 pref_side = back_spine
+                        ? make_dir_sym_long_z(0.0, back_long_sign, 0.0)
+                        : make_dir_sym_long_z(0.0, 0.15 * back_long_sign, -0.35);
                     std::vector<uint8_t> connected(linfos.size(), 0);
                     connected[0] = 1;
                     std::vector<int32_t> conn_verts = linfos[0].verts;
@@ -1800,7 +2185,7 @@ struct UnwrapMesh {
                         }
                         if (targets.empty()) break;
                         int32_t hit_v = -1;
-                        auto bp = directed_path(cur_int, conn_verts, targets, true, pref_side, cmid, false, nullptr, &hit_v);
+                        auto bp = directed_path(cur_int, conn_verts, targets, true, pref_side, area_cen, false, nullptr, &hit_v);
                         if (bp.empty() || hit_v < 0 || v_to_loop[hit_v] < 0) break;
                         std::vector<uint8_t> rem_e(E, 0);
                         for (int32_t e : bp) { cuts[e] = 1; rem_e[e] = 1; }
@@ -1810,23 +2195,16 @@ struct UnwrapMesh {
                         connected[hli] = 1;
                         conn_verts.insert(conn_verts.end(), linfos[hli].verts.begin(), linfos[hli].verts.end());
                     }
-                    // On a huge horizontal quadruped/dragon torso (> 20% area), if variant requests Front/Back
-                    // or Left/Right split, or if torso still wraps 360 deg around spine, add clean ventral/dorsal relief!
-                    if (out_creature_type == 3 && !back_spine && comp_a >= total_area * 0.22 && linfos.size() >= 4) {
-                        // Already opened along ventral belly by bridges above -> unwraps like an animal pelt!
-                        // If dorsal back is still pinched between front and rear, keep dorsal clean (standard game-art pelt!)
-                    }
                 }
                 continue;
             }
 
-            // CASE B: Single open collar (B == 1) — Capped Limb, Paw, Wing, Tail, Horn, Head, or Bust!
+            // CASE B: Single open collar (B == 1) — Capped Leg, Tail, Wing, Ear, Horn, Hand, Head
             if (linfos.size() == 1) {
                 const auto& main_lp = linfos[0];
                 double r_col = std::max(main_lp.perim / (2.0 * kPi), 1e-5);
                 double constr = (4.0 * kPi * comp_a) / std::max(main_lp.perim * main_lp.perim, 1e-10);
 
-                // Compute local geodesic depth from collar inside this chart
                 std::unordered_map<int32_t, std::vector<std::pair<int32_t, double>>> ladj;
                 for (int32_t e : ca.internal_edges) {
                     ladj[edges[e].v0].push_back({edges[e].v1, edges[e].length});
@@ -1854,47 +2232,49 @@ struct UnwrapMesh {
                 }
                 double depth_ratio = max_d / r_col;
 
-                // Check PCA flatness: flat wide appendage (Dragon Wing / Splayed Hand / Flat Foot) -> Clamshell Split!
+                // Clamshell Dorsal/Ventral split ONLY for genuinely flat wide appendages:
+                //   - On Dragon/Quadruped: flat wide Dragon Wings (flatness <= 0.30, area >= 2.5%), NEVER chunky dog paws!
+                //   - On Bipeds: splayed Hands & Feet (flatness <= 0.44, area >= 0.8%).
                 PcaResult pca = compute_pca(verts, ca.verts);
                 double flatness = pca.stds[2] / std::max(pca.stds[1], 1e-6);
-                if (comp.size() >= 24 && flatness <= 0.44 && depth_ratio >= 1.15 && comp_a >= total_area * 0.008) {
+                double max_flat = (out_creature_type == 3) ? 0.30 : 0.44;
+                double min_cs_af = (out_creature_type == 3) ? 0.025 : 0.008;
+                if (comp.size() >= 24 && flatness <= max_flat && depth_ratio >= 1.15 && comp_a >= total_area * min_cs_af) {
                     if (apply_clamshell_split(comp, ca.internal_edges, pca.axes[2], cuts)) {
                         continue;
                     }
                 }
 
-                // ANY capped limb, leg, paw, tail, horn, snout, or head wrapping > ~140 deg
-                // (depth_ratio >= 1.25 OR constr >= 1.38) MUST get 1 clean hidden seam to eliminate bullseyes!
+                // Single clean hidden seam from collar to tip (1 seam per leg, 1 seam per tail, 1 seam on head!)
                 if (depth_ratio >= 1.25 || constr >= 1.38 || comp_a >= total_area * 0.35) {
                     Vec3 ax = (verts[v_tip] - main_lp.cen);
                     Vec3 ax_hat = (ax.len2() > 1e-8) ? ax.normalized() : Vec3{0, 0, 1};
                     Vec3 cmid = (main_lp.cen + verts[v_tip]) * 0.5;
-                    bool is_head_like = (is_x_sym && std::fabs(cmid.x - plane_x) <= bspan.x * 0.14 &&
+                    bool is_head_like = (is_sym && std::fabs(sym_coord(cmid) - sym_plane) <= sym_span() * 0.14 &&
                                          (comp_a >= total_area * 0.25 || cmid.z >= bmin.z + bspan.z * 0.65));
 
                     Vec3 hide_dir;
                     if (is_head_like) {
-                        // Head / Bust: seam along back-top midline (protects face/snout!)
-                        hide_dir = {0.0, back_y_sign, 0.25};
+                        hide_dir = make_dir_sym_long_z(0.0, back_long_sign, 0.25);
                     } else if (std::fabs(ax_hat.z) < 0.60) {
-                        // Horizontal limb / tail / arm / snout / wing: hide UNDERNEATH (-Z)!
-                        Vec3 raw{0.0, 0.25 * back_y_sign, -0.96};
+                        // Tail / Horizontal limb / Wing root: strictly UNDERNEATH (-Z)!
+                        Vec3 raw = make_dir_sym_long_z(0.0, 0.20 * back_long_sign, -0.98);
                         hide_dir = raw - ax_hat * raw.dot(ax_hat);
-                    } else if (std::fabs(cmid.x - plane_x) > bspan.x * 0.05) {
-                        // Vertical leg (dog/cat/human): hide on INNER-MEDIAL side (facing plane_x) + back!
-                        double sx = (cmid.x > plane_x) ? -1.0 : 1.0;
-                        Vec3 raw{sx * 0.80, back_y_sign * 0.60, 0.0};
+                    } else if (std::fabs(sym_coord(cmid) - sym_plane) > sym_span() * 0.05) {
+                        // Vertical leg (dog/cat/human): INNER-MEDIAL side (facing symmetry center) + slight rear!
+                        double sx = (sym_coord(cmid) > sym_plane) ? -1.0 : 1.0;
+                        Vec3 raw = make_dir_sym_long_z(sx * 0.85, back_long_sign * 0.52, 0.0);
                         hide_dir = raw - ax_hat * raw.dot(ax_hat);
                     } else {
-                        hide_dir = {0.0, back_y_sign, 0.0};
+                        hide_dir = make_dir_sym_long_z(0.0, back_long_sign, 0.0);
                     }
-                    hide_dir = (hide_dir.len2() > 1e-8) ? hide_dir.normalized() : Vec3{0, back_y_sign, 0};
+                    hide_dir = (hide_dir.len2() > 1e-8) ? hide_dir.normalized() : make_dir_sym_long_z(0.0, back_long_sign, 0.0);
 
                     int32_t v_start = main_lp.verts[0];
                     double best_s = -1e30;
                     for (int32_t v : main_lp.verts) {
                         double sc = (verts[v] - main_lp.cen).dot(hide_dir);
-                        if (is_head_like && is_x_sym) sc -= std::fabs(verts[v].x - plane_x) * 3.0;
+                        if (is_head_like && is_sym) sc -= std::fabs(sym_coord(verts[v]) - sym_plane) * 3.0;
                         if (sc > best_s) { best_s = sc; v_start = v; }
                     }
                     std::vector<uint8_t> avoid_rim(V, 0);
@@ -1905,15 +2285,15 @@ struct UnwrapMesh {
                     );
                     for (int32_t e : path) cuts[e] = 1;
 
-                    // Optional Crown-T relief on standalone head variant
-                    if (crown_t && is_head_like && is_x_sym && !path.empty()) {
+                    if (crown_t && is_head_like && is_sym && !path.empty()) {
                         Vec3 cp = verts[v_tip];
                         const double sgns[2] = {-1.0, 1.0};
                         for (int si = 0; si < 2; ++si) {
                             double sgn = sgns[si];
                             int32_t best_tv = -1;
                             double best_d = 1e30;
-                            Vec3 tgt{cp.x + sgn * bspan.x * 0.30, cp.y, cp.z - bspan.z * 0.14};
+                            Vec3 offset = make_dir_sym_long_z(sgn * sym_span() * 0.30, 0.0, -bspan.z * 0.14);
+                            Vec3 tgt = cp + offset;
                             for (int32_t v : ca.verts) {
                                 if (v == v_tip || avoid_rim[v]) continue;
                                 double d2 = (verts[v] - tgt).len2();
@@ -1939,14 +2319,16 @@ struct UnwrapMesh {
                     if (pr < pmin) { pmin = pr; v_min = v; }
                     if (pr > pmax) { pmax = pr; v_max = v; }
                 }
-                Vec3 hide_d = (std::fabs(pca.axes[0].z) < 0.55) ? Vec3{0, 0, -1} : Vec3{0, back_y_sign, 0};
-                auto path = directed_path(ca.internal_edges, {v_min}, {v_max}, true, hide_d, pca.center, is_x_sym);
+                Vec3 hide_d = (std::fabs(pca.axes[0].z) < 0.55)
+                    ? Vec3{0, 0, -1}
+                    : make_dir_sym_long_z(0.0, back_long_sign, 0.0);
+                auto path = directed_path(ca.internal_edges, {v_min}, {v_max}, true, hide_d, pca.center, is_sym);
                 for (int32_t e : path) cuts[e] = 1;
             }
         }
 
         (void)detach_parts;
-        heal_micro_scraps(cuts);
+        heal_micro_scraps(cuts, protected_small);
     }
 
     // ========================================================================
@@ -1957,6 +2339,20 @@ struct UnwrapMesh {
         std::vector<uint8_t>& cuts,
         const void* cancel_tok
     ) const {
+        // Guard for tiny slender whisker / eyelash / hair-card shells: ZERO seams!
+        if (F <= 48) {
+            std::vector<int32_t> all_v(V);
+            std::iota(all_v.begin(), all_v.end(), 0);
+            PcaResult pca = compute_pca(verts, all_v);
+            bool has_open_edge = false;
+            for (int32_t e = 0; e < E; ++e) {
+                if (!edges[e].is_manifold) { has_open_edge = true; break; }
+            }
+            if (has_open_edge && (F <= 16 || (pca.stds[0] / std::max(pca.stds[1], 1e-6)) >= 3.2)) {
+                return;
+            }
+        }
+
         const bool split_creases = (cfg.flags & BUV_UFLAG_SPLIT_CREASES) != 0;
         const double crease_deg = (cfg.crease_deg > 1.0) ? cfg.crease_deg : 74.0;
 
@@ -1998,7 +2394,6 @@ struct UnwrapMesh {
             }
         }
 
-        // Open every non-flat chart to a topological disk (B >= 1, chi == 1)
         auto charts = charts_from_cuts(cuts);
         for (const auto& comp : charts) {
             if (buv_internal::is_cancelled(cancel_tok)) break;
@@ -2048,7 +2443,7 @@ struct UnwrapMesh {
                         if (p < pmin) { pmin = p; vmin = v; }
                         if (p > pmax) { pmax = p; vmax = v; }
                     }
-                    auto path = directed_path(ca.internal_edges, {vmin}, {vmax}, true, {0, back_y_sign, 0}, pca.center);
+                    auto path = directed_path(ca.internal_edges, {vmin}, {vmax}, true, make_dir_sym_long_z(0.0, back_long_sign, 0.0), pca.center);
                     for (int32_t e : path) cuts[e] = 1;
                 }
             } else if (ca.chi < 2 - ca.B) {
@@ -2134,7 +2529,6 @@ BUV_API int32_t buv_unwrap_compute_seams(
         return 0;
     }
 
-    // Write final seams + planar chart flags (for hard-surface flat charts)
     int32_t n_seams = 0;
     for (int32_t e = 0; e < num_edges; ++e) {
         out_edge_seam[e] = cuts[e];
