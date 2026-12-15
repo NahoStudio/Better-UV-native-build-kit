@@ -1,0 +1,20 @@
+schema_version = "1.0.0"
+
+id = "better_uv"
+version = "3.0.0"
+name = "Better UV"
+tagline = "UV unwrapping, interactive 3D edge tracing, stretch optimization, UDIM packing, and Trim Sheets"
+maintainer = "Naho Studio"
+type = "add-on"
+
+blender_version_min = "5.0.0"
+
+license = [
+  "SPDX:GPL-3.0-or-later",
+]
+
+copyright = [
+  "2026 Naho Studio",
+]
+
+tags = ["UV", "Mesh"]
