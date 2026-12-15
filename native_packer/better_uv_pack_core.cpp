@@ -24,6 +24,7 @@
 #include <mutex>
 #include <numeric>
 #include <random>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -101,6 +102,7 @@ static inline int popcnt64(uint64_t v) {
 }
 
 static inline int ctz64(uint64_t v) {
+    if (v == 0ULL) return 64;
 #if defined(__GNUC__) || defined(__clang__)
     return __builtin_ctzll(v);
 #else
@@ -111,6 +113,7 @@ static inline int ctz64(uint64_t v) {
 }
 
 static inline int clz64(uint64_t v) {
+    if (v == 0ULL) return 64;
 #if defined(__GNUC__) || defined(__clang__)
     return __builtin_clzll(v);
 #else

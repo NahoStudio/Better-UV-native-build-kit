@@ -16,6 +16,9 @@
   #ifndef WIN32_LEAN_AND_MEAN
     #define WIN32_LEAN_AND_MEAN
   #endif
+  #ifndef NOMINMAX
+    #define NOMINMAX
+  #endif
   #include <windows.h>
 #else
   #include <dlfcn.h>
@@ -111,7 +114,7 @@ struct VkApi {
         lib = LoadLibraryA("vulkan-1.dll");
         if (!lib) return false;
         getInstanceProcAddr = reinterpret_cast<PFN_buv_vkGetInstanceProcAddr>(
-            reinterpret_cast<void*>(GetProcAddress(lib, "vkGetInstanceProcAddr"))
+            GetProcAddress(lib, "vkGetInstanceProcAddr")
         );
 #elif defined(__APPLE__)
         const char* cands[] = {
@@ -237,7 +240,9 @@ public:
     MappedBuffer out_buf{};
 
     ~VulkanPackEngine() {
+#if !defined(_WIN32)
         shutdown();
+#endif
     }
 
     void destroy_buffer(MappedBuffer& mb) {
@@ -607,7 +612,7 @@ public:
         if (!allow_software_vk && !info.is_hardware) return false;
         if (grid_res <= 0 || grid_res > static_cast<int>(kMaxGrid)) return false;
 
-        const uint32_t n_rots = static_cast<uint32_t>(std::min<size_t>(rots.size(), kMaxRots));
+        const uint32_t n_rots = static_cast<uint32_t>((std::min<size_t>)(rots.size(), kMaxRots));
         if (n_rots == 0u) return true;
 
         const uint32_t w32 = static_cast<uint32_t>((grid_res + 31) >> 5);
@@ -631,7 +636,7 @@ public:
         for (uint32_t r = 0; r < n_rots; ++r) {
             total_mask_words += rots[r].rows32.size();
         }
-        size_t needed_mask_bytes = std::max<size_t>(64u, total_mask_words * sizeof(uint32_t));
+        size_t needed_mask_bytes = (std::max<size_t>)(64u, total_mask_words * sizeof(uint32_t));
         if (needed_mask_bytes > mask_buf.capacity) {
             if (!create_mapped_storage_buffer(needed_mask_bytes * 2u, mask_buf)) return false;
             update_descriptor_bindings();
@@ -679,8 +684,8 @@ public:
             static_cast<uint32_t>(border_cells),
             lim_hi,
             static_cast<uint32_t>(heuristic),
-            static_cast<uint32_t>(std::max(0, max_used_x)),
-            static_cast<uint32_t>(std::max(0, max_used_y)),
+            static_cast<uint32_t>((std::max)(0, max_used_x)),
+            static_cast<uint32_t>((std::max)(0, max_used_y)),
             n_rots
         };
         vk.cmdPushConstants(cmd_buf, pipe_layout, BUV_VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);

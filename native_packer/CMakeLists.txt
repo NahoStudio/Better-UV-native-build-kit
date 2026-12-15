@@ -52,7 +52,7 @@ set_target_properties(better_uv_pack PROPERTIES
     VISIBILITY_INLINES_HIDDEN ON
 )
 
-target_compile_definitions(better_uv_pack PRIVATE BUV_PACK_EXPORTS)
+target_compile_definitions(better_uv_pack PRIVATE BUV_PACK_EXPORTS NOMINMAX WIN32_LEAN_AND_MEAN)
 
 if(MSVC)
     target_compile_options(better_uv_pack PRIVATE /O2 /Oi /Ot /GL /W3 /EHsc /MD)
