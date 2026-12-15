@@ -290,11 +290,14 @@ def _draw_pack_section(layout, props, packing, brushing=False):
         boost_sub = row3.row(align=True)
         boost_sub.enabled = (not props.pack_keep_scale) and (props.pack_mode != "TO_FREE") and (props.pack_udim_tiles == 1)
         boost_sub.prop(props, "pack_boost_small", text="Boost Small", toggle=True)
+        from . import properties as _buv_props
+        _prefs_eng = _buv_props.get_addon_prefs()
+        _eng_mode = getattr(_prefs_eng, "pack_engine", "AUTO") if _prefs_eng is not None else "AUTO"
         eng_row = col.row(align=True)
         eng_row.scale_y = 0.85
         eng_row.label(
-            text=f"Engine: {pack_native.get_engine_status_label()}",
-            icon=("SHADERFX" if pack_native.is_native_available() else "INFO"),
+            text=f"Engine: {pack_native.get_engine_status_label(_eng_mode)}",
+            icon=("SHADERFX" if (pack_native.is_native_available() and _eng_mode != "PYTHON") else "INFO"),
         )
 
 

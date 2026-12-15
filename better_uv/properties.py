@@ -571,10 +571,11 @@ class BetterUVPreferences(AddonPreferences):
     )
     pack_engine: EnumProperty(
         name="Packing Engine",
-        description="Choose between the Native C++17 / Vulkan GPU packer binary (when installed) and the built-in Python/NumPy engine",
+        description="Choose between Cooperative Vulkan GPU + C++17 CPU, dedicated Vulkan GPU, C++17 CPU only, or built-in Python/NumPy",
         items=[
-            ("AUTO", "Auto (Native if installed)", "Use Native C++ / GPU engine automatically when available, otherwise fall back to Python"),
-            ("NATIVE", "Native C++ / GPU", "Prefer Native C++ / GPU engine (falls back to Python if binary is missing)"),
+            ("AUTO", "Auto (Vulkan GPU + CPU)", "Use hardware Vulkan GPU + multi-thread C++17 CPU cooperatively when available (falls back to CPU/Python)"),
+            ("GPU", "Vulkan GPU", "Run packing evaluation on the Vulkan Compute GPU backend"),
+            ("CPU", "Native C++ CPU", "Use multi-thread C++17 CPU engine only"),
             ("PYTHON", "Python (Built-in)", "Force built-in Python/NumPy engine"),
         ],
         default="AUTO",
@@ -630,8 +631,8 @@ class BetterUVPreferences(AddonPreferences):
         box_eng = layout.box()
         hdr_eng = box_eng.row(align=True)
         hdr_eng.label(
-            text=f"Packing Engine: {pack_native.get_engine_status_label()}",
-            icon=("SHADERFX" if pack_native.is_native_available() else "PACKAGE"),
+            text=f"Packing Engine: {pack_native.get_engine_status_label(self.pack_engine)}",
+            icon=("SHADERFX" if (pack_native.is_native_available() and self.pack_engine != "PYTHON") else "PACKAGE"),
         )
         box_eng.prop(self, "pack_engine")
         box_eng.label(text=pack_native.get_engine_detail_text(), icon="INFO")

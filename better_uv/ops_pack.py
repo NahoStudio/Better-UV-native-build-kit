@@ -46,18 +46,29 @@ def _rot_step_to_count(step_str):
     return _ROT_STEP_MAP.get(str(step_str), 4)
 
 
-def _should_use_native_packer(context, big_priority=False):
-    """Return True when the Native C++17 / GPU engine is loaded and allowed by preferences."""
+def _resolve_native_packer(context, big_priority=False):
+    """Return `(use_native, backend_const, engine_label)` according to installed binary & user preference."""
     if big_priority or not pack_native.is_native_available():
-        return False
+        return False, pack_native.BUV_BACKEND_AUTO, "Python"
+    mode = "AUTO"
     try:
         from . import properties
         prefs = properties.get_addon_prefs(context)
-        if prefs is not None and getattr(prefs, "pack_engine", "AUTO") == "PYTHON":
-            return False
+        if prefs is not None:
+            mode = str(getattr(prefs, "pack_engine", "AUTO"))
     except Exception:
-        pass
-    return True
+        mode = "AUTO"
+    if mode == "PYTHON":
+        return False, pack_native.BUV_BACKEND_AUTO, "Python"
+    if mode == "CPU":
+        return True, pack_native.BUV_BACKEND_CPU, pack_native.get_engine_status_label("CPU")
+    if mode == "GPU":
+        return True, pack_native.BUV_BACKEND_VULKAN_GPU, pack_native.get_engine_status_label("GPU")
+    return True, pack_native.BUV_BACKEND_AUTO, pack_native.get_engine_status_label("AUTO")
+
+
+def _should_use_native_packer(context, big_priority=False):
+    return _resolve_native_packer(context, big_priority=big_priority)[0]
 
 
 def _rot_is_ortho_k(rot):
@@ -1992,8 +2003,7 @@ def _prepare_pack_job(
     allow_rotate = bool(getattr(props, "pack_rotate", False)) if rotate_override is None else bool(rotate_override)
     rot_steps = _rot_step_to_count(getattr(props, "pack_rot_step", "90")) if allow_rotate else 1
     exact_shape = bool(getattr(props, "pack_exact_shape", True))
-    use_native = _should_use_native_packer(context, big_priority=big_priority)
-    engine_label = pack_native.get_engine_status_label() if use_native else "Python"
+    use_native, native_backend, engine_label = _resolve_native_packer(context, big_priority=big_priority)
     boost_small_opt = bool(getattr(props, "pack_boost_small", False)) if boost_small_override is None else bool(boost_small_override)
     small_boost = boost_small_opt and (not big_priority) and (not keep_scale) and (pack_mode != "TO_FREE") and (num_tiles == 1)
     coherent_rot = not allow_rotate
@@ -2138,6 +2148,7 @@ def _prepare_pack_job(
             "rot_steps": rot_steps,
             "exact_shape": exact_shape,
             "use_native": use_native,
+            "native_backend": native_backend,
             "engine_label": engine_label,
             "capped_by_strip": False,
             "sub_jobs": [sub],
@@ -2200,6 +2211,7 @@ def _prepare_pack_job(
             "rot_steps": rot_steps,
             "exact_shape": exact_shape,
             "use_native": use_native,
+            "native_backend": native_backend,
             "engine_label": engine_label,
             "capped_by_strip": False,
             "sub_jobs": sub_jobs,
@@ -2244,6 +2256,7 @@ def _prepare_pack_job(
         "rot_steps": rot_steps,
         "exact_shape": exact_shape,
         "use_native": use_native,
+        "native_backend": native_backend,
         "engine_label": engine_label,
         "capped_by_strip": capped_by_strip,
         "sub_jobs": [sub],
@@ -2510,6 +2523,7 @@ def _run_native_pack_subjob(job, sub, max_iterations=24, max_time_ms=0, seed=101
         max_time_ms=int(max_time_ms),
         seed=int(seed),
         best_scale_hint=float(best_scale_hint),
+        backend=int(job.get("native_backend", pack_native.BUV_BACKEND_AUTO)),
         cancel_token=cancel_token,
     )
 

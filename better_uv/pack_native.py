@@ -16,6 +16,7 @@ BUV_BACKEND_VULKAN_GPU = 2
 
 BUV_CAP_CPU_MT = 1 << 0
 BUV_CAP_VULKAN_GPU = 1 << 1
+BUV_CAP_VULKAN_SW = 1 << 2
 
 BUV_FLAG_ALLOW_ROTATE = 1 << 0
 BUV_FLAG_KEEP_SCALE = 1 << 1
@@ -224,13 +225,27 @@ def has_vulkan_gpu():
     return bool(_LOADER.capabilities & BUV_CAP_VULKAN_GPU)
 
 
-def get_engine_status_label():
+def has_any_vulkan():
+    return bool(_LOADER.capabilities & (BUV_CAP_VULKAN_GPU | BUV_CAP_VULKAN_SW))
+
+
+def get_engine_status_label(mode="AUTO"):
     """Short human-readable status badge for UI / Preferences."""
+    if mode == "PYTHON":
+        return "Python Engine"
     if _LOADER.ensure_loaded():
         caps = _LOADER.capabilities
-        if caps & BUV_CAP_VULKAN_GPU:
-            return "Native C++ / Vulkan GPU"
         threads = os.cpu_count() or 4
+        if mode == "CPU":
+            return f"Native C++ ({threads}T)"
+        if mode == "GPU":
+            if caps & BUV_CAP_VULKAN_GPU:
+                return "Vulkan GPU"
+            if caps & BUV_CAP_VULKAN_SW:
+                return "Vulkan SW"
+            return f"Native C++ ({threads}T)"
+        if caps & BUV_CAP_VULKAN_GPU:
+            return f"Vulkan GPU + CPU ({threads}T)"
         return f"Native C++ ({threads}T)"
     return "Python Engine"
 
