@@ -13,6 +13,7 @@
 #endif
 #include "better_uv_pack_api.h"
 #include "better_uv_pack_vulkan.h"
+#include "buv_cancel_internal.h"
 
 #include <algorithm>
 #include <atomic>
@@ -32,9 +33,7 @@ namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 
-struct CancelToken {
-    std::atomic<bool> cancelled{false};
-};
+using CancelToken = buv_internal::CancelToken;
 
 struct Tri2D {
     double x0, y0, x1, y1, x2, y2;
@@ -1350,7 +1349,7 @@ BUV_API int32_t buv_get_abi_version(void) {
 
 BUV_API int32_t buv_get_capabilities(char* out_name, int32_t max_len) {
     auto vk_info = buv_vk::query_device_info();
-    int32_t caps = BUV_CAP_CPU_MT;
+    int32_t caps = BUV_CAP_CPU_MT | BUV_CAP_UNWRAP_NATIVE;
     std::string label;
     if (vk_info.available && vk_info.is_hardware) {
         caps |= BUV_CAP_VULKAN_GPU;

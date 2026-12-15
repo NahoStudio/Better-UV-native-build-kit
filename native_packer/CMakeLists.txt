@@ -41,6 +41,7 @@ endif()
 set(BUV_SOURCES
     better_uv_pack_core.cpp
     better_uv_pack_vulkan.cpp
+    better_uv_unwrap_core.cpp
 )
 
 add_library(better_uv_pack SHARED ${BUV_SOURCES})

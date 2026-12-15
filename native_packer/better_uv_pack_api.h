@@ -1,5 +1,5 @@
-// Better UV Native Packer — Stable C ABI (v1)
-// Forward-compatible with Phase 1 (C++17 Multi-Thread CPU) and Phase 2 (Vulkan Compute GPU)
+// Better UV Native Engine — Stable C ABI (v1)
+// Covers both Multi-Thread/Vulkan Packing and Multi-Thread Universal Smart Unwrap.
 // Copyright (c) 2026 Naho Studio. Licensed under GPL-3.0-or-later.
 
 #ifndef BETTER_UV_PACK_API_H
@@ -32,6 +32,7 @@ extern "C" {
 #define BUV_CAP_CPU_MT         (1 << 0)
 #define BUV_CAP_VULKAN_GPU     (1 << 1)
 #define BUV_CAP_VULKAN_SW      (1 << 2)
+#define BUV_CAP_UNWRAP_NATIVE  (1 << 3)
 
 // Pack flags
 #define BUV_FLAG_ALLOW_ROTATE  (1u << 0)
@@ -39,13 +40,24 @@ extern "C" {
 #define BUV_FLAG_PIXEL_SNAP    (1u << 2)
 #define BUV_FLAG_PRECISE_SHAPE (1u << 3)
 
+// Unwrap flags
+#define BUV_UFLAG_USE_AO          (1u << 0)
+#define BUV_UFLAG_CUT_INTERNAL    (1u << 1)
+#define BUV_UFLAG_SPLIT_CREASES   (1u << 2)
+#define BUV_UFLAG_CROWN_T         (1u << 3)
+#define BUV_UFLAG_DETACH_PARTS    (1u << 4)
+#define BUV_UFLAG_SENSITIVE_PARTS (1u << 5)
+#define BUV_UFLAG_BACK_SPINE      (1u << 6)
+#define BUV_UFLAG_SPLIT_DISTAL    (1u << 7)
+#define BUV_UFLAG_MID_LIMB        (1u << 8)
+
 typedef struct BuvPackConfig {
     int32_t  abi_version;     // must equal BUV_PACK_ABI_VERSION
     int32_t  backend;         // BUV_BACKEND_*
     int32_t  num_threads;     // 0 = auto (hardware_concurrency)
     int32_t  num_tiles;       // 1..10 UDIM tiles
     int32_t  rot_steps;       // 1 (locked), 2, 4 (90 deg), 8 (45 deg), 16 (22.5 deg), 36 (10 deg), 72 (5 deg)
-    int32_t  grid_res;        // 0 = auto (256 fast / 384 precise), or 128..512
+    int32_t  grid_res;        // 0 = auto, or 128..512
     int32_t  max_iterations;  // candidate ordering/heuristic search count
     int32_t  max_time_ms;     // 0 = unlimited; >0 = soft time budget in ms
     int32_t  seed;            // deterministic base RNG seed
@@ -92,6 +104,28 @@ typedef struct BuvPackStats {
     double  elapsed_ms;
 } BuvPackStats;
 
+typedef struct BuvUnwrapConfig {
+    int32_t  abi_version;     // must equal BUV_PACK_ABI_VERSION
+    int32_t  variant_id;      // 0..11 Smart Unwrap layout variant
+    int32_t  num_threads;     // 0 = auto (hardware_concurrency)
+    int32_t  max_time_ms;     // 0 = unlimited; >0 soft timeout guard
+    uint32_t flags;           // bitmask of BUV_UFLAG_*
+    double   crease_deg;      // hard-surface dihedral split threshold (deg)
+    double   seam_side_sign;  // +1.0 or -1.0 preferred seam side
+} BuvUnwrapConfig;
+
+typedef struct BuvUnwrapStats {
+    int32_t success;
+    int32_t is_organic;       // 1 if shell classified organic, 0 if hard-surface
+    int32_t creature_type;    // 0=hard_surface, 1=organic_simple, 2=biped, 3=quadruped_or_winged
+    int32_t num_charts;
+    int32_t num_seams;
+    int32_t num_appendages;
+    int32_t threads_used;
+    int32_t cancelled;
+    double  elapsed_ms;
+} BuvUnwrapStats;
+
 BUV_API int32_t buv_get_abi_version(void);
 BUV_API int32_t buv_get_capabilities(char* out_name, int32_t max_len);
 
@@ -107,6 +141,24 @@ BUV_API int32_t buv_pack_run(
     int32_t                num_tris,
     BuvIslandOutput*       out_placements,
     BuvPackStats*          out_stats,
+    void*                  cancel_token
+);
+
+BUV_API int32_t buv_unwrap_compute_seams(
+    const BuvUnwrapConfig* cfg,
+    const double*          verts_xyz,
+    int32_t                num_verts,
+    const int32_t*         face_vert_offsets,
+    const int32_t*         face_vert_indices,
+    int32_t                num_faces,
+    const int32_t*         edge_verts,
+    const uint8_t*         edge_sharp,
+    int32_t                num_edges,
+    const uint8_t*         face_zone,
+    uint8_t*               out_edge_seam,
+    uint8_t*               out_face_planar,
+    double*                out_planar_normals,
+    BuvUnwrapStats*        out_stats,
     void*                  cancel_token
 );
 
